@@ -289,6 +289,12 @@ pub unsafe extern "C" fn hivra_receive_capsule_chat_json(out_json: *mut *mut c_c
         });
     if let Ok(messages) = fetched {
         for message in messages {
+            if crate::consensus_attestation_api::queue_incoming_attestation_if_match(
+                &message,
+                local_pubkey,
+            ) {
+                continue;
+            }
             let _ = queue_incoming_chat_if_match(&message, local_pubkey);
         }
     } else if let Err(code) = fetched {
