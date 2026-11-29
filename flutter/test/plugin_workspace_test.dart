@@ -3490,6 +3490,79 @@ void main() {
   );
 
   testWidgets(
+    'VPS status and cycle result distinguish stale data and recovery',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final actions = <String>[];
+      var reachable = true;
+      var hasCompletedCycle = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              return {
+                ...presentation(),
+                'message': 'Jack is running',
+                'summary': 'ETH-USDT',
+                'host_connection': {
+                  'target': 'vps',
+                  'host': 'server.example',
+                  'health': reachable ? 'running' : 'unavailable',
+                },
+                'execution': {
+                  'running': reachable,
+                  'active': reachable,
+                  if (reachable && hasCompletedCycle) ...{
+                    'last_checked_at_ms': 1793750978108,
+                    'last_result': 'Waiting for an eligible entry',
+                  },
+                },
+                'actions': [
+                  if (!reachable) {'id': 'inspect', 'label': 'Preview market'},
+                ],
+              };
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Current status'), findsOneWidget);
+      expect(
+        find.text('No completed cycle reported by the VPS.'),
+        findsOneWidget,
+      );
+
+      hasCompletedCycle = true;
+      await tester.pump(const Duration(seconds: 60));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Last completed cycle:'), findsOneWidget);
+      expect(find.text('Waiting for an eligible entry'), findsOneWidget);
+
+      reachable = false;
+      await tester.pump(const Duration(seconds: 60));
+      await tester.pumpAndSettle();
+      expect(find.text('Stale data'), findsOneWidget);
+      expect(find.text('ETH-USDT'), findsOneWidget);
+      expect(find.text('Jack is running'), findsNothing);
+      expect(find.text('VPS process is running'), findsNothing);
+      expect(find.text('Preview market'), findsNothing);
+      expect(find.textContaining('Last completed cycle:'), findsNothing);
+
+      reachable = true;
+      await tester.tap(find.text('Retry connection'));
+      await tester.pumpAndSettle();
+      expect(find.text('Stale data'), findsNothing);
+      expect(find.text('Jack is running'), findsOneWidget);
+      expect(find.text('Waiting for an eligible entry'), findsOneWidget);
+      expect(actions, ['open', 'open', 'open', 'open']);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'long cycle receipt stays expandable above settings and does not replace a preview',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(360, 780));
@@ -5239,6 +5312,157 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+  for (final hasGrant in [false, true]) {
+    testWidgets(
+      'public preview asks for reads only (existing grant: $hasGrant)',
+      (tester) async {
+        const readAccess = {
+          'version': 2,
+          'network': [
+            {
+              'origin': 'https://market.example',
+              'methods': ['GET'],
+            },
+          ],
+        };
+        const accountAccess = {
+          'version': 2,
+          'network': [
+            {
+              'origin': 'https://market.example',
+              'methods': ['GET', 'POST'],
+              'credential': 'account',
+            },
+          ],
+          'credentials': {
+            'account': [
+              {'id': 'token', 'label': 'Account token'},
+            ],
+          },
+        };
+        const credentials = {
+          'account': {'token': 'stored-reference'},
+        };
+        final expiry =
+            DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch;
+        final previousScope = {
+          'version': 2,
+          'description': 'Existing account access',
+          'access': accountAccess,
+        };
+        var grants = 0;
+        final drafts = <String>[];
+        Map<String, dynamic>? execution =
+            hasGrant
+                ? {
+                  'active': true,
+                  'enabled': true,
+                  'running': false,
+                  'revision': 3,
+                  'scope': previousScope,
+                  'access': accountAccess,
+                  'credentials': credentials,
+                  'expires_at_ms': expiry,
+                }
+                : null;
+        Map<String, dynamic> view() => {
+          ...presentation(),
+          'access': accountAccess,
+          'fields': [
+            {'id': 'symbol', 'label': 'Symbol', 'type': 'text', 'value': 'BTC'},
+          ],
+          'actions': [
+            {
+              'id': 'preview',
+              'label': 'Preview market',
+              'public_access': readAccess,
+            },
+          ],
+          if (execution != null) 'execution': execution,
+        };
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PluginWorkspaceScreen(
+              listSecrets:
+                  () async =>
+                      throw StateError('Preview must not open the vault'),
+              configureExecution: ({
+                required enabled,
+                required expiresAtMs,
+                expectedRevision,
+                revoke = false,
+                approvedScope,
+                credentialBindings,
+                settings = const {},
+              }) async {
+                grants++;
+                expect(enabled, isTrue);
+                expect(expectedRevision, hasGrant ? 3 : null);
+                expect(expiresAtMs, hasGrant ? expiry : null);
+                expect(credentialBindings, hasGrant ? isNull : isEmpty);
+                expect(
+                  approvedScope!['access'],
+                  hasGrant
+                      ? {
+                        ...accountAccess,
+                        'network': [
+                          ...accountAccess['network'] as List,
+                          ...readAccess['network'] as List,
+                        ],
+                      }
+                      : readAccess,
+                );
+                execution = {
+                  'active': true,
+                  'enabled': true,
+                  'running': false,
+                  'scope': approvedScope,
+                  'access': approvedScope['access'],
+                  'credentials': hasGrant ? credentials : const {},
+                };
+                return view();
+              },
+              runWorkspaceAction: (action, settings) async {
+                if (action == 'preview') {
+                  drafts.add(settings['symbol'] as String);
+                }
+                return view();
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final preview = find.text('Preview market');
+        await tester.enterText(
+          find.byKey(const ValueKey('plugin-field-symbol')),
+          'ETH',
+        );
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+        expect(find.text('https://market.example\nGET'), findsOneWidget);
+        expect(find.text('Account token'), findsNothing);
+        expect(drafts, isEmpty);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(grants, 0);
+        expect(drafts, isEmpty);
+
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Allow'));
+        await tester.pumpAndSettle();
+        expect(grants, 1);
+        expect(drafts, ['ETH']);
+
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+        expect(find.text('Allow'), findsNothing);
+        expect(grants, 1);
+        expect(drafts, hasLength(2));
+      },
+    );
+  }
+
   testWidgets(
     'choice source requests only its declared access and cancellation never loads choices',
     (tester) async {
