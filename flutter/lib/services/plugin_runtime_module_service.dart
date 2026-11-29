@@ -345,64 +345,74 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     final c = await _remote.connection(owner, record.pluginId!);
     if (grant?['executor'] == 'vps') {
       final previousPackage = _isPreviousPackageAssignment(record, grant);
-      final connection = c?['executor_id'] == grant!['executor_id'] ? c : null;
+      final opening = action == 'open';
+      var connection = c?['executor_id'] == grant!['executor_id'] ? c : null;
+      if (previousPackage && !opening) {
+        throw StateError(_updatedPackageStart);
+      }
+      if (connection == null && !previousPackage) {
+        throw StateError('Assigned VPS is unavailable; no local fallback');
+      }
       Map<String, dynamic>? result;
       String? unavailable;
-      if (previousPackage) {
-        if (action != 'open') throw StateError(_updatedPackageStart);
-        unavailable = 'package_updated';
+      if (connection == null) {
+        unavailable = 'unavailable';
       } else {
-        if (connection == null) {
-          throw StateError('Assigned VPS is unavailable; no local fallback');
-        }
+        final target = connection;
         try {
-          if (action == 'open' &&
-              (connection['package_id'] == null ||
-                  connection['package_digest'] != grant['package_digest'])) {
-            result = await _recoverWorkspaceBinding(record, grant, connection);
+          if (opening) {
+            result = await _readAssignedStatus(grant, target);
+            if (!previousPackage && result['runner']?['state'] == 'running') {
+              final binding = Map<String, dynamic>.from(
+                result['binding'] as Map,
+              );
+              if (target['package_id'] != binding['package_id'] ||
+                  target['package_digest'] != binding['package_digest']) {
+                // Recover a lost setup acknowledgement using the verified
+                // handoff in the status reply. This only saves transport metadata.
+                connection = await confirmWorkspaceHandoff(
+                  record,
+                  grant,
+                  () => _remote.rememberBinding(
+                    target,
+                    binding,
+                    digest: grant['package_digest'] as String,
+                  ),
+                );
+              }
+            }
           } else {
             result = await _runAssignedWorkspace(
               record,
               grant,
-              connection,
+              target,
               action,
               settings,
             );
-            final controls = result['runner']?['execution_controls'];
-            if (action == 'open' &&
-                result['runner']?['state'] == 'replaced' &&
-                grant['handoff_id'] is String &&
-                controls is int &&
-                controls >= 5) {
-              result = await _recoverWorkspaceBinding(
-                record,
-                grant,
-                connection,
-              );
-            }
           }
           final state = result['runner']?['state'];
           if (state == 'replaced' || state == 'not_started') {
-            if (action != 'open') {
+            if (!opening) {
               throw StateError(
                 'The VPS no longer runs this assignment; use Start',
               );
             }
             unavailable = state as String;
-          } else if (result['view'] is! Map) {
+          } else if (result['view'] is! Map ||
+              (previousPackage && result['view']['execution'] is! Map)) {
             throw StateError(
               'VPS observation unavailable; its lifecycle is not verified',
             );
           }
         } catch (_) {
-          if (action != 'open') rethrow;
+          if (!opening) rethrow;
           unavailable = 'unavailable';
         }
       }
       final Map<String, dynamic> view;
-      if (unavailable != null) {
+      if (unavailable != null || previousPackage) {
         // This is this Capsule's own retained view, not the other executor's
-        // account state. The common read-only path cannot dispatch or schedule.
+        // controls. The common read-only path cannot dispatch or schedule.
         view = await super.runWorkspaceAction(
           record: record,
           action: 'open',
@@ -411,23 +421,74 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       } else {
         view = Map<String, dynamic>.from(result!['view'] as Map);
       }
+      Map? observation;
+      if (opening && unavailable == null) {
+        final current = await super.readWorkspaceExecution(
+          record,
+          ownerCapsuleHex: owner,
+          enforceHost: false,
+          allowRemoteRecoveryBinding: true,
+        );
+        if (![
+              'executor',
+              'executor_id',
+              'package_id',
+              'package_digest',
+              'handoff_id',
+              'revision',
+            ].every((key) => current?[key] == grant[key]) ||
+            !mapEquals(
+              connection,
+              await _remote.connection(owner, record.pluginId!),
+            )) {
+          throw StateError('VPS assignment changed during observation');
+        }
+        if (previousPackage) observation = result!['view'] as Map;
+      }
       if (activeCapsuleRootHex() != owner ||
           (await registry.resolveRuntimeBinding(record.pluginId!)).packageId !=
               record.id) {
         throw StateError('Capsule or package changed');
       }
+      final remoteView = result?['view'];
+      final remoteExecution =
+          remoteView is Map ? remoteView['execution'] : null;
+      final revocationUnconfirmed =
+          grant['revoked'] == true &&
+          unavailable != 'replaced' &&
+          (remoteExecution is! Map || remoteExecution['revoked'] != true);
       return {
         ...view,
         if (previousPackage) ...{
+          if (observation != null)
+            for (final key in [
+              'summary',
+              'message',
+              'columns',
+              'rows',
+              'details',
+            ])
+              if (observation.containsKey(key)) key: observation[key],
           'actions': [
             if (connection?['selected'] == true)
               for (final action in view['actions'] as List)
                 if (action['host'] == 'workspace.start') action,
           ],
           'execution': {
-            'active': false,
-            'enabled': false,
-            'running': false,
+            // The previous assignment is evidence only. Its access, secret
+            // references and controls cannot authorize the installed package.
+            if (observation?['execution'] case final Map execution)
+              for (final key in [
+                'active',
+                'enabled',
+                'running',
+                'revoked',
+                'expires_at_ms',
+                'last_checked_at_ms',
+                'last_result',
+                'last_error',
+              ])
+                key: execution[key],
             'revision': grant['revision'],
           },
         },
@@ -437,6 +498,8 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           'port': connection?['port'],
           'saved': connection != null,
           'health': unavailable ?? result!['runner']['state'],
+          if (previousPackage) 'package_updated': true,
+          if (revocationUnconfirmed) 'revocation_unconfirmed': true,
           'observation_error': result?['observation_error'],
         },
       };
@@ -469,12 +532,8 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     String action,
     Map<String, dynamic> settings,
   ) async {
-    if (action != 'open' ||
-        grant['revoked'] == true ||
-        grant['expires_at_ms'] == null) {
-      final status = await _requireExecutionControls(connection);
-      if (status['runner']?['state'] == 'not_started') return status;
-    }
+    final status = await _requireExecutionControls(connection);
+    if (status['runner']?['state'] == 'not_started') return status;
     if (activeCapsuleRootHex() != grant['owner']) {
       throw StateError('Capsule changed');
     }
@@ -491,39 +550,34 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     }.contains(adoption['runner']?['state'])) {
       return adoption;
     }
-    return _remote.request(
-      connection,
-      action == 'open' ? 'status' : 'action',
-      action == 'open' ? const {} : {'action': action, 'settings': settings},
-    );
+    return _remote.request(connection, 'action', {
+      'action': action,
+      'settings': settings,
+    });
   }
 
-  Future<Map<String, dynamic>> _recoverWorkspaceBinding(
-    WasmPluginRecord record,
+  Future<Map<String, dynamic>> _readAssignedStatus(
     Map<String, dynamic> grant,
     Map<String, dynamic> connection,
-  ) async {
+  ) {
+    final digest = grant['package_digest'];
     final handoff = grant['handoff_id'];
-    if (handoff is! String) {
+    final packageId =
+        connection['package_digest'] == digest
+            ? connection['package_id']
+            : null;
+    if (packageId == null && handoff == null) {
       throw StateError('The VPS assignment is unconfirmed');
     }
-    final digest = grant['package_digest'] as String;
-    final observed = await _remote.request(
-      {...connection, 'package_id': record.id, 'package_digest': digest},
+    return _remote.request(
+      {
+        ...connection,
+        'package_id': packageId ?? grant['package_id'],
+        'package_digest': digest,
+      },
       'status',
-      {'handoff_id': handoff},
+      {if (handoff != null) 'handoff_id': handoff},
     );
-    if (observed['runner']?['state'] != 'running') return observed;
-    final confirmed = await confirmWorkspaceHandoff(
-      record,
-      grant,
-      () => _remote.rememberBinding(
-        connection,
-        Map<String, dynamic>.from(observed['binding'] as Map),
-        digest: digest,
-      ),
-    );
-    return _runAssignedWorkspace(record, grant, confirmed, 'open', const {});
   }
 
   @override
