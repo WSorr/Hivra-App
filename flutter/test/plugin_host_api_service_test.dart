@@ -82,6 +82,79 @@ void main() {
       );
     },
   );
+  test(
+    'ordinary actions may request only unauthenticated HTTPS GET access',
+    () {
+      const capabilities = {'network.http'};
+      const access = {
+        'version': 2,
+        'network': [
+          {
+            'origin': 'https://service.example',
+            'methods': ['GET'],
+          },
+        ],
+      };
+      void validate(
+        Map<String, dynamic> action, [
+        Set<String> grants = capabilities,
+      ]) => PluginWorkspaceContractHandler.validateView({
+        'title': 'Workspace',
+        'message': '',
+        'details': '',
+        'fields': [],
+        'actions': [
+          {'id': 'preview', 'label': 'Preview', ...action},
+        ],
+        'rows': [],
+        'columns': [],
+      }, capabilities: grants);
+
+      expect(() => validate({'public_access': access}), returnsNormally);
+      expect(
+        () => validate({'public_access': access}, {}),
+        throwsFormatException,
+      );
+      for (final rejected in [
+        {'access': access},
+        {'public_access': access, 'host': 'workspace.authorize'},
+        {
+          'public_access': {...access, 'inference': true},
+        },
+        {
+          'public_access': {
+            ...access,
+            'network': [
+              {
+                'origin': 'https://service.example',
+                'methods': ['GET', 'POST'],
+              },
+            ],
+          },
+        },
+        {
+          'public_access': {
+            'version': 2,
+            'network': [
+              {
+                'origin': 'https://service.example',
+                'methods': ['GET'],
+                'credential': 'account',
+              },
+            ],
+            'credentials': {
+              'account': [
+                {'id': 'token', 'label': 'Token'},
+              ],
+            },
+          },
+        },
+      ]) {
+        expect(() => validate(rejected), throwsFormatException);
+      }
+    },
+  );
+
   group('PluginHostApiService', () {
     test(
       'retired workspace operations are refused before invoking WASM',

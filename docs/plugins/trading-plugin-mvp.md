@@ -65,6 +65,10 @@ quality is measured separately from actual closed-trade outcomes.
 4. See the currently formed lines, their side and timeframe, the exact entry
    price and the reason an entry is or is not eligible. No unexplained
    `active` state or hidden confirmation chain.
+   Before Start, Preview market reads BingX market data for the selected
+   instrument and timeframes. It asks for public read permission if needed and
+   uses no exchange keys, even with a connected account. During scheduled
+   execution, Jack refreshes its own observations and the workspace shows its status.
 5. After initial setup, the primary controls are the chosen instrument, margin
    per entry, and Start/Stop. Start, stop, or update with one user action each
    in either mode; do not expose a whitelist, scanner, runner ID, or session
