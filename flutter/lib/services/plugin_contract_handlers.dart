@@ -186,6 +186,23 @@ class PluginWorkspaceContractHandler implements PluginHostContractHandler {
       if (action['access'] != null) {
         throw const FormatException('Access is configured once by the owner');
       }
+      if (action['public_access'] case final Object access) {
+        requireGrants({'network.http'});
+        PluginCapabilityDispatcher.validateAccess(access);
+        final scope = access as Map;
+        final network = scope['network'] as List;
+        if (action['host'] != null ||
+            scope['inference'] == true ||
+            (scope['credentials'] as Map?)?.isNotEmpty == true ||
+            network.isEmpty ||
+            network.any(
+              (n) =>
+                  n['credential'] != null ||
+                  (n['methods'] as List).any((method) => method != 'GET'),
+            )) {
+          throw const FormatException('Action access must be public reads');
+        }
+      }
       switch (action['host']) {
         case 'workspace.authorize':
           if (view['access'] == null) {
