@@ -139,9 +139,11 @@ VPS selected and a new Start available without root reconnection.
 With execution controls 5, a `status` request may include its saved `handoff_id`
 and the expected package digest to recover a lost setup reply. The runner
 confirms the current binding only when owner, executor, plugin, package digest
-and handoff all match. The client saves that transport binding under the
-existing authority lease and resumes the existing acknowledgement path. An
-unmatched handoff receives only the requested binding and no workspace view.
+and handoff all match. The client saves a recovered transport binding under
+the existing authority lease. That same status response supplies the view.
+An unmatched handoff receives only the requested binding and no workspace
+view. An older runtime that cannot check a saved handoff cannot qualify its
+status as current.
 Only an authorized Start uses `setup`; observation never replaces a runner.
 
 Full revocation remains reachable when first workspace open fails, including
@@ -150,8 +152,9 @@ local revocation before contacting the remote executor, including a retained
 remote grant from a replaced package. Enabling execution still requires the
 current package binding. If remote stop is not acknowledged, the UI reports
 that uncertainty; local revocation cannot prove that an unreachable executor
-stopped. A later recovered handoff carries the revoked permission and retained
-opaque state without renewing execution.
+stopped. Later status reads retain the revoked local permission and show when
+the remote stop is still unconfirmed. The owner can retry through Revoke plugin
+permissions.
 
 Execution controls 6 let Revoke identify the saved `handoff_id`. A freshly
 installed runtime with an empty data directory, or a registered runner without
@@ -420,14 +423,17 @@ observation refreshes. This is an in-memory presentation only: grant changes,
 package replacement and process shutdown invalidate it. Completion is not a
 claim that a provider accepted an effect; the package's result retains that
 distinction. No service history or effect journal is persisted by this projection.
-For a current assignment, remote `status` presents the package's latest atomic opaque checkpoint without
+Opening or refreshing an assigned VPS workspace sends `status` only. For a
+current assignment it presents the package's latest atomic opaque checkpoint without
 waiting for a workflow's state lease. It invokes `open` once with the current
 owner/package checks and grant metadata, but saves no returned state, dispatches
 no capability requests and does not arm scheduling. The package owns the view
 and observation age; this is not a fresh service reconciliation. An exact
 adoption replay uses only the authority lease, so recovering its lost
-acknowledgement cannot delay reopening behind a cycle. It never repeats Start,
-restores older state or renews access; source Stop/revocation still propagates.
+acknowledgement cannot delay custody operations behind a cycle. It never
+repeats Start, restores older state or renews access. Explicit Revoke and
+effectful actions still carry retained local revocation through the existing
+authority path.
 New adoption and effectful actions retain the serialized state/custody path.
 The owner may choose a deadline or authorize until revocation. `workspace.stop`
 fully revokes host dispatch. A package may expose an ordinary partial-Stop

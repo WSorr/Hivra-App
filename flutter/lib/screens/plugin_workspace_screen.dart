@@ -336,11 +336,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
 
   bool _isSavedView(Map view) {
     final connection = view['host_connection'];
-    return const {
-          'replaced',
-          'unavailable',
-          'package_updated',
-        }.contains(connection?['health']) ||
+    return const {'replaced', 'unavailable'}.contains(connection?['health']) ||
         (connection?['target'] == 'vps' &&
             connection?['health'] == 'not_started');
   }
@@ -637,9 +633,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     ),
   ].join('\n\n');
 
+  bool get _revocationUnconfirmed =>
+      _view?['host_connection']?['revocation_unconfirmed'] == true;
+
   bool _hasAccess(Map<String, dynamic> requested) {
     final execution = _view?['execution'];
-    if (execution is! Map ||
+    if (_revocationUnconfirmed ||
+        execution is! Map ||
         execution['active'] != true ||
         execution['enabled'] != true ||
         execution['access'] is! Map) {
@@ -1277,7 +1277,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         expiry <= DateTime.now().millisecondsSinceEpoch;
     final revokeControl =
         widget.configureExecution != null &&
-                (_observationUnavailable || execution?['active'] == true)
+                (_observationUnavailable ||
+                    _revocationUnconfirmed ||
+                    execution?['active'] == true)
             ? OutlinedButton(
               onPressed: _choosing ? null : () => _stopExecution(revoke: true),
               style: OutlinedButton.styleFrom(foregroundColor: colors.error),
@@ -1319,14 +1321,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             widget.connectVps != null &&
             view?['host_connection']?['saved'] == true);
     final connectionHealth = view?['host_connection']?['health'];
+    final assignmentReplaced = connectionHealth == 'replaced';
     final health = switch (connectionHealth) {
       'not_started' => 'No running assignment on this VPS',
       'setup_unconfirmed' => 'No assignment started from this Capsule',
       'running' => 'VPS process is running',
       'detached' => 'Execution authority ended',
-      'replaced' => 'Previous assignment replaced',
       'unavailable' => 'Previous assignment unavailable',
-      'package_updated' => 'Package updated',
       _ => 'Checking connection',
     };
 
@@ -1439,10 +1440,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ),
                   if (_observationUnavailable && revokeControl != null)
                     revokeControl,
-                  if ((view == null ||
-                          (_observationUnavailable &&
-                              connectionHealth != 'package_updated')) &&
-                      !_busy)
+                  if ((view == null || _observationUnavailable) && !_busy)
                     OutlinedButton(
                       onPressed: _choosing ? null : () => _run('open'),
                       child: Text(
@@ -1473,7 +1471,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     panel(statusTitle, [
                       if (_observationUnavailable) ...[
                         Text(
-                          'Stale data',
+                          assignmentReplaced
+                              ? 'Assignment replaced'
+                              : 'Stale data',
                           style: theme.textTheme.titleMedium?.copyWith(
                             color: colors.error,
                           ),
@@ -1481,10 +1481,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         Text(switch (connectionHealth) {
                           'not_started' =>
                             'Use Revoke plugin permissions to clear the saved assignment.',
-                          'package_updated' =>
-                            'Confirm Start to replace the previous VPS assignment with this version.',
                           'replaced' =>
-                            'This VPS assignment was replaced. The snapshot belongs to the previous assignment.',
+                            'This Capsule’s saved assignment is no longer current on the VPS. '
+                                'Open the current assignment on the device that started it to see its status and last cycle.',
                           _ =>
                             'Current VPS status is unavailable. The VPS may continue running while the app is disconnected.',
                         }),
@@ -1494,6 +1493,14 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           ),
                         const SizedBox(height: 12),
                       ],
+                      if (_revocationUnconfirmed)
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            'Permissions revoked on this device. The VPS has '
+                            'not confirmed the stop. Use Revoke plugin permissions to retry.',
+                          ),
+                        ),
                       if (_edited) ...[
                         Text(
                           'Changes not applied. The observation below uses the previous settings.',
@@ -1523,7 +1530,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             'Local execution requires this app to stay open.',
                           ),
                         ],
-                        if ((!_observationUnavailable ||
+                        if (!assignmentReplaced &&
+                            (!_observationUnavailable ||
                                 connectionHealth != 'running') &&
                             (view['host_connection']['target'] == 'vps' ||
                                 view['host_connection']['host'] != null)) ...[
@@ -1539,6 +1547,15 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                   'setup_unconfirmed')
                             Text(health, style: theme.textTheme.bodySmall),
                         ],
+                        if (!assignmentReplaced &&
+                            view['host_connection']['package_updated'] == true)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 6),
+                            child: Text(
+                              'Start applies the installed package to this VPS. '
+                              'Status refers to the previous assignment.',
+                            ),
+                          ),
                         if (widget.connectVps != null) ...[
                           const SizedBox(height: 12),
                           Wrap(
