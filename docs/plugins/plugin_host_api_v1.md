@@ -379,9 +379,18 @@ A `workspace.authorize` presentation action reuses active matching access before
 running the package's ordinary connection action. Absent or broader access opens
 the existing owner permission form; **Plugin permissions** remains the explicit
 way to change an existing connection or its terms. Reusing Connect neither
-issues another grant nor restarts a schedule. Package actions cannot carry
-independent `access`. Connecting after Stop/revocation does not inherit the ended
-schedule; an explicit permissions edit may retain an already running workflow.
+issues another grant nor restarts a schedule. Connecting after Stop/revocation
+does not inherit the ended schedule; an explicit permissions edit may retain
+an already running workflow.
+
+An ordinary, locally owned action can declare `public_access` using the common
+permission descriptor with unauthenticated HTTPS GET entries. The host reuses
+matching access or requests the missing reads through the existing owner form,
+without opening the vault. Approval uses the existing grant and preserves the
+scope, credential bindings and expiry of an active grant. Cancellation leaves
+the action undispatched. This descriptor cannot authorize writes, inference,
+protected credentials, or a VPS action. Hosts that do not recognize the optional
+descriptor still render the ordinary action using previously granted access.
 Start uses `schedule: {version: 2, action,
 interval_seconds, description, access}`. By default Start preserves the
 absolute expiry and secret connections of an active matching grant. While
@@ -546,7 +555,8 @@ Its historical package may still be removed from the installed inventory.
   pending observations. Explicit package results and failures remain visible as
   the last action across timer ticks and app resume. Refresh status, reopening
   and Start resume workflow observation. Edits survive status refresh, and
-  failed observations mark the view unavailable.
+  failed observations label the saved workspace as stale. Cached status
+  messages are hidden until an observation succeeds.
   Current execution location and the existing device/VPS controls appear before
   Start. The Start label and its existing permission form name the intended
   destination. A selected VPS is the next Start target, not evidence that
