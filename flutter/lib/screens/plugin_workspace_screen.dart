@@ -264,7 +264,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ? _view!['execution']['expires_at_ms'] as int?
                     : DateTime.now().millisecondsSinceEpoch + duration,
             expectedRevision: _view!['execution']['revision'] as int?,
-            approvedScope: {...scope, 'access': _view!['execution']['access']},
+            approvedScope: scope,
             settings: settings,
           );
         }
