@@ -104,9 +104,16 @@ quality is measured separately from actual closed-trade outcomes.
    managed entry: manual orders are visible, never automatically adopted or
    cancelled. Failed reading is not an empty list; reopening requires fresh
    provider evidence rather than presenting cached rows as current.
-7. Reopen the app or restart the runner under the same assignment. The same
-   order is reconciled, not submitted again. This recovery does not extend an
-   assignment ended by replacement. Stop preserves the form for the next Start
+7. Reopen the app, retry a request, or reconnect to the same runner process
+   under the current assignment. Reconcile the same order by its provider
+   identity. A runner process restart, instrument switch, or new Start ends
+   the previous assignment. Earlier orders, positions, and exchange-side SL/TP
+   stay under the owner's manual control, including when starting again on
+   the same instrument. Read-only account checks can prevent a conflicting
+   entry, and compatible candle snapshots can be reused. A response from an
+   earlier assignment cannot resume its workflow. When runner generation is
+   unknown, order reads are allowed and order mutations are disabled.
+   Stop preserves the form for the next Start
    and prevents new entries but does not
    cancel a pending exchange order or close a position. The existing order stays
    visible and may still fill; its filled position remains managed. Cancel order
