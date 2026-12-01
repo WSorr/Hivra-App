@@ -325,7 +325,15 @@ All requests have `kind`, a correlation `id` matching
 An invocation receives `api_version: 2`, `action`, opaque `state`, transient
 `context`, owner-submitted `settings`, `observed_at_ms`, current `execution`
 (`enabled`, `running`, `scope`), and the previous request's `result` when continuing.
-It returns `state`, `context`, `view`, and zero or one `requests`. The host
+The Capsule process and the serving headless runner also supply
+`execution.runner_generation` to the workspace they own. This opaque
+identifier is stable for the process across requests and reconnects.
+A replacement process supplies a new identifier.
+Its absence means the generation is unknown. The generation identifies the
+executor and confers no permission to dispatch. The host sets
+`execution.preparing_start` during owner-authorized Start preparation.
+
+The package returns `state`, `context`, `view`, and zero or one `requests`. The host
 adds the request's `id` to the result and invokes its exact continuation.
 For packages declaring opaque storage, non-null state is persisted before dispatch. Without that capability state is transient and may be null; no workspace file is read or written. A private strategy may have internal
 semantic commands, but they never cross this public request boundary.
@@ -534,8 +542,9 @@ workspace uses normal package removal with explicit saved-data deletion and
 reinstall. Incompatible state is rejected before
 persistence. Existing local files are not deleted by this source change. Future migration of real owner
 sessions must explicitly define which unresolved identities require retention
-before replacing their execution path. New protocol-2 sessions retain their
-own pending intent across ordinary restart.
+before replacing their execution path. Protocol-2 sessions retain their
+unresolved dispatch identities across process restarts. A package defines
+whether an identity may still be used for management or only for lookup.
 
 The same HTTP/authentication and inference primitives support Moltbook's
 package-owned workflow; its old host controller is removed. Current release
