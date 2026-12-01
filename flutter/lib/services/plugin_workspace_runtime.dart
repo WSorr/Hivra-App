@@ -16,6 +16,16 @@ import 'wasm_plugin_registry_service.dart';
 /// The single workspace executor shared by app and headless hosts.
 /// Credentials are host ports; package state remains opaque.
 class PluginWorkspaceRuntime {
+  static final String processGeneration = _newProcessGeneration();
+
+  static String _newProcessGeneration() {
+    final random = Random.secure();
+    return List.generate(
+      32,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
   static final Map<String, Future<void>> _workspaceTails = {};
   static final Map<String, PluginWorkspaceRuntime> _scheduledHosts = {};
   static final Map<String, Timer> _scheduledTimers = {};
@@ -47,6 +57,7 @@ class PluginWorkspaceRuntime {
   bool _schedulingClosed = false;
   final String executionHost;
   final String? executionIdentity;
+  final String? runnerGeneration;
 
   PluginWorkspaceRuntime({
     required this.registry,
@@ -61,12 +72,17 @@ class PluginWorkspaceRuntime {
     this.scheduleTimers = true,
     this.executionHost = 'local',
     this.executionIdentity,
+    this.runnerGeneration,
   }) : _fileStore = fileStore,
        _readActiveCapsuleRootHex = readActiveCapsuleRootHex,
        _readCredentials = readCredentials,
        _capabilities = capabilities ?? const PluginCapabilityDispatcher() {
     if (!{'local', 'vps'}.contains(executionHost)) {
       throw ArgumentError('Unsupported execution host');
+    }
+    if (runnerGeneration != null &&
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(runnerGeneration!)) {
+      throw ArgumentError('Invalid runner process generation');
     }
     if (executionHost == 'vps' &&
         (executionIdentity == null ||
@@ -185,6 +201,7 @@ class PluginWorkspaceRuntime {
     bool readOnly = false,
     Map<String, dynamic>? choiceAccess,
     bool choiceAccessApproved = false,
+    bool preparingStart = false,
     Future<void> Function(Map<String, dynamic>, Map<String, dynamic>?)?
     saveStart,
   }) async {
@@ -263,6 +280,9 @@ class PluginWorkspaceRuntime {
             if (effectiveSettings.isNotEmpty) 'settings': effectiveSettings,
             'observed_at_ms': DateTime.now().toUtc().millisecondsSinceEpoch,
             'execution': {
+              if (runnerGeneration != null && ownsExecution)
+                'runner_generation': runnerGeneration,
+              if (preparingStart || saveStart != null) 'preparing_start': true,
               'enabled':
                   ownsExecution &&
                   current?['version'] == 2 &&
@@ -1132,6 +1152,7 @@ class PluginWorkspaceRuntime {
               record,
               startAction,
               Map<String, dynamic>.from(incoming['settings'] as Map),
+              preparingStart: true,
             );
           }
         }),

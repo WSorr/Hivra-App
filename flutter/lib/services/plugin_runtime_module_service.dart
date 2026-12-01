@@ -46,7 +46,10 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
   }) : _fileStore = fileStore,
        _providedRemote = workspaceRemote,
        _secretVault = secretVault,
-       super(resolveCredentialReferences: secretVault.resolveReferences);
+       super(
+         runnerGeneration: PluginWorkspaceRuntime.processGeneration,
+         resolveCredentialReferences: secretVault.resolveReferences,
+       );
 
   Future<void> removePlugin(
     WasmPluginRecord record, {
