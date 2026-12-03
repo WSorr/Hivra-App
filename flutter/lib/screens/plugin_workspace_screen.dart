@@ -15,6 +15,7 @@ typedef PluginWorkspaceAction =
 class PluginWorkspaceScreen extends StatefulWidget {
   final List<String> capabilities;
   final PluginWorkspaceAction runWorkspaceAction;
+  final Future<Map<String, dynamic>> Function()? readWorkspaceStatus;
   final Future<Map<String, dynamic>> Function(
     String action,
     Map<String, dynamic> access,
@@ -50,6 +51,7 @@ class PluginWorkspaceScreen extends StatefulWidget {
     super.key,
     this.capabilities = const [],
     required this.runWorkspaceAction,
+    this.readWorkspaceStatus,
     this.loadLocalChoices,
     this.listSecrets,
     this.saveSecrets,
@@ -109,8 +111,12 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   }
 
   void _refreshVisibleStatus() {
+    // On desktop, a window can stay visible after another app takes focus.
+    final visible =
+        _appState == AppLifecycleState.resumed ||
+        _appState == AppLifecycleState.inactive;
     if (mounted &&
-        _appState == AppLifecycleState.resumed &&
+        visible &&
         ModalRoute.of(context)?.isCurrent == true &&
         _supportsExecution &&
         _view?['execution']?['running'] == true &&
@@ -268,6 +274,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             settings: settings,
           );
         }
+      } else if (background && widget.readWorkspaceStatus != null) {
+        view = await widget.readWorkspaceStatus!();
       } else {
         view = await widget.runWorkspaceAction(action, settings);
       }

@@ -2546,6 +2546,78 @@ void main() {
     },
   );
 
+  for (final host in ['local', 'vps']) {
+    test(
+      'scheduled background GET yields and is delivered once on a later $host tick',
+      () async {
+        final f = await Fixture.create();
+        addTearDown(f.close);
+        f.method = 'GET';
+        f.extraRequest = {'background': true};
+        final began = Completer<void>();
+        final transport = Completer<void>();
+        f.onSend = () async {
+          if (!began.isCompleted) began.complete();
+          await transport.future;
+        };
+        f.onReadSecrets = () async =>
+            fail('Public history requested credentials');
+        await f.enable();
+        final executor = 'e' * 64;
+        if (host == 'vps') {
+          await f.changeGrant((grant) {
+            grant['executor'] = 'vps';
+            grant['executor_id'] = executor;
+          });
+        }
+        final runtime = f.runtime(
+          executionHost: host,
+          executionIdentity: host == 'vps' ? executor : null,
+        );
+        Future<void> cycle() async {
+          await runtime
+              .runScheduledWorkspaceCycle(f.registry.record)
+              .timeout(const Duration(seconds: 2));
+        }
+
+        await cycle();
+        await began.future.timeout(const Duration(seconds: 2));
+        await cycle();
+        expect(f.received.map((r) => r['outcome']), ['pending', 'pending']);
+        expect(f.sends, 1);
+        transport.complete();
+        await cycle();
+        expect(f.received.last['outcome'], 'response');
+        expect(f.received.last['body'], 'arbitrary service bytes');
+        expect(f.sends, 1);
+        await cycle();
+        expect(f.received.last['outcome'], 'pending');
+        expect(f.sends, 2);
+        // Each run action and continuation still passed through the serial state lease.
+        expect((await f.state())['private_schema'], {'pending': true});
+      },
+    );
+  }
+
+  test('a background request cannot use a signed or mutating grant', () async {
+    final f = await Fixture.create();
+    addTearDown(f.close);
+    f.extraRequest = {'background': true};
+    await f.enable();
+    final runtime = f.runtime();
+    await expectLater(
+      runtime.runScheduledWorkspaceCycle(f.registry.record),
+      throwsStateError,
+    );
+    f.method = 'GET';
+    f.credential = 'default';
+    await expectLater(
+      runtime.runScheduledWorkspaceCycle(f.registry.record),
+      throwsStateError,
+    );
+    expect(f.sends, 0);
+  });
+
   test(
     'Start wakes the package immediately; observation never starts a second cycle',
     () async {
@@ -4908,6 +4980,52 @@ void main() {
       );
       expect(credentialOpens, 0);
       expect(f.received.single['outcome'], 'not_dispatched');
+    },
+  );
+  testWidgets(
+    'a visible inactive workspace refreshes its cursor through the status reader',
+    (tester) async {
+      final actions = <String>[];
+      var checks = 0;
+      var close = '16:35 UTC';
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'message': 'Last processed close: $close',
+        'execution': {'mode': 'local', 'enabled': true, 'running': true},
+        'host_connection': {'target': 'local'},
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              return view();
+            },
+            readWorkspaceStatus: () async {
+              checks++;
+              return view();
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:35 UTC'), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      close = '16:40 UTC';
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+      expect(checks, 1);
+      expect(actions, ['open']);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 30));
+      expect(checks, 1);
+      await tester.pumpWidget(const SizedBox());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     },
   );
   testWidgets(
