@@ -2560,8 +2560,8 @@ void main() {
           if (!began.isCompleted) began.complete();
           await transport.future;
         };
-        f.onReadSecrets = () async =>
-            fail('Public history requested credentials');
+        f.onReadSecrets =
+            () async => fail('Public history requested credentials');
         await f.enable();
         final executor = 'e' * 64;
         if (host == 'vps') {
@@ -5028,6 +5028,63 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     },
   );
+  for (final startsDisconnected in [false, true]) {
+    testWidgets(
+      'a saved VPS workspace retries a disconnected status (cold: $startsDisconnected)',
+      (tester) async {
+        final actions = <String>[];
+        var statusReads = 0;
+        var health = startsDisconnected ? 'unavailable' : 'running';
+        Map<String, dynamic> view() => {
+          ...presentation(),
+          'message': 'Last processed close: 16:40 UTC',
+          'execution': {'mode': 'vps', 'running': health == 'running'},
+          'host_connection': {'target': 'vps', 'health': health, 'saved': true},
+        };
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PluginWorkspaceScreen(
+              capabilities: const ['workspace.schedule'],
+              runWorkspaceAction: (action, _) async {
+                actions.add(action);
+                return view();
+              },
+              readWorkspaceStatus: () async {
+                statusReads++;
+                return view();
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (!startsDisconnected) {
+          expect(find.text('Stale data'), findsNothing);
+          health = 'unavailable';
+          await tester.pump(const Duration(minutes: 1));
+          await tester.pumpAndSettle();
+          expect(statusReads, 1);
+        }
+        expect(find.text('Stale data'), findsOneWidget);
+        final beforeRecovery = statusReads;
+        health = 'running';
+        await tester.pump(const Duration(minutes: 1));
+        await tester.pumpAndSettle();
+        expect(statusReads, beforeRecovery + 1);
+        expect(find.text('Stale data'), findsNothing);
+        expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+        expect(actions, ['open']);
+
+        health = 'replaced';
+        await tester.pump(const Duration(minutes: 1));
+        await tester.pumpAndSettle();
+        final afterReplacement = statusReads;
+        expect(find.text('Assignment replaced'), findsOneWidget);
+        await tester.pump(const Duration(minutes: 2));
+        expect(statusReads, afterReplacement);
+        expect(actions, ['open']);
+      },
+    );
+  }
   testWidgets(
     'explicit package results and failures survive polling and app resume until reopening',
     (tester) async {

@@ -110,6 +110,26 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     if (state == AppLifecycleState.resumed) _refreshVisibleStatus();
   }
 
+  bool _canPollStatus(Map<String, dynamic>? view) {
+    if (view == null) return false;
+    final connection = view['host_connection'];
+    if (connection?['target'] == 'vps') {
+      if (connection['revocation_unconfirmed'] == true) return false;
+      switch (connection['health']) {
+        case 'unavailable':
+          // A retained view cannot tell us whether the VPS is still running.
+          // Keep the bound, read-only status check alive through an outage.
+          return connection['saved'] == true &&
+              widget.readWorkspaceStatus != null;
+        case 'replaced':
+        case 'not_started':
+        case 'detached':
+          return false;
+      }
+    }
+    return view['execution']?['running'] == true;
+  }
+
   void _refreshVisibleStatus() {
     // On desktop, a window can stay visible after another app takes focus.
     final visible =
@@ -119,7 +139,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         visible &&
         ModalRoute.of(context)?.isCurrent == true &&
         _supportsExecution &&
-        _view?['execution']?['running'] == true &&
+        _canPollStatus(_view) &&
         !_actionResultVisible &&
         !_busy &&
         !_choosing &&
@@ -312,9 +332,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       });
       _refresh?.cancel();
       _refresh = null;
-      if (_supportsExecution &&
-          view['execution']?['running'] == true &&
-          !_actionResultVisible) {
+      if (_supportsExecution && _canPollStatus(view) && !_actionResultVisible) {
         final remote = view['host_connection']?['target'] == 'vps';
         _refresh = Timer.periodic(
           Duration(seconds: remote ? 60 : 15),
