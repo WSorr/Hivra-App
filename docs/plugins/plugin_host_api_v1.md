@@ -316,7 +316,7 @@ All requests have `kind`, a correlation `id` matching
 | --- | --- | --- | --- |
 | `api.describe` | none | none | `catalog`: operation descriptors |
 | `runtime.yield` | `workspace.continue` | none | correlation only; begins a fresh bounded invocation |
-| `http.request` | `network.http` and `credentials.use` when protected | `url`, `method`, optional string `body`, string-map `headers`, `credential`, `auth`, `max_response_bytes`, `response_json_paths` | `outcome`, HTTP `status`, bounded `headers`, raw `body` or selected `json`, or safe `error` |
+| `http.request` | `network.http` and `credentials.use` when protected | `url`, `method`, optional string `body`, string-map `headers`, `credential`, `auth`, `max_response_bytes`, `response_json_paths`, `background` | `outcome`, HTTP `status`, bounded `headers`, raw `body` or selected `json`, or safe `error` |
 | `runtime.wait` | `workspace.continue` | integer `milliseconds` from 0 to 60000 | correlation only after a bounded delay |
 | `storage.read` | `state.plugin.read_write` | `key` | string or null `value`, or size `error` |
 | `storage.write` | `state.plugin.read_write` | `key`, string `value` | `written` |
@@ -337,6 +337,14 @@ The package returns `state`, `context`, `view`, and zero or one `requests`. The 
 adds the request's `id` to the result and invokes its exact continuation.
 For packages declaring opaque storage, non-null state is persisted before dispatch. Without that capability state is transient and may be null; no workspace file is read or written. A private strategy may have internal
 semantic commands, but they never cross this public request boundary.
+
+A scheduled action can set `background: true` on a public GET with
+no body, headers, or credentials. The host checks the current grant and
+returns `outcome: pending` while the transport runs. A later cycle polls
+by submitting the same request parameters with a new correlation ID. It
+receives the bounded response once. A workspace has one in-flight read
+of this kind. Grant, package or executor replacement discards its result.
+Package state is written only on the normal serial continuation path.
 
 Example package output:
 
@@ -419,7 +427,10 @@ then saves the workspace before enabling the new grant under the existing
 leases. Failed preparation retains the previous plan. A queued wake for an old
 grant revision cannot start after replacement.
 Local Start schedules its first wake immediately. The
-configured interval separates subsequent completed cycles. Reopening a workspace
+configured interval separates subsequent completed cycles by default.
+Workflows may set `cadence: "fixed"` in the schedule to measure from the start
+of the previous cycle and skip elapsed intervals if it runs long. Cycles do
+not overlap. Reopening a workspace
 or restoring an existing scheduler retains the interval and does not add an
 extra immediate action. Merely connecting credentials without a schedule runs
 no cycle. Every wake uses the same package/grant-checked executor; service
