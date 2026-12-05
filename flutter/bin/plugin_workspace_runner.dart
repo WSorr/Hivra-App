@@ -39,8 +39,10 @@ Future<void> main(List<String> args) async {
       return;
     }
     if (args[0] == 'setup') {
+      phase = 'setup_input';
       final input = await _readMessage(stdin);
       _verifyTransportIdentity(input);
+      phase = 'setup_installation';
       final result = await WorkspaceRunner.setup(root, input);
       stdout.writeln(jsonEncode(result));
       return;

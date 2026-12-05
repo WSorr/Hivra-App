@@ -744,7 +744,9 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
     exec runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" /opt/hivra-workspace/current/bin/hivra-workspace-runner request /var/lib/hivra-workspace ;;
   setup)
     systemctl stop hivra-workspace-runner.service
-    trap 'systemctl start hivra-workspace-runner.service' EXIT
+    # A rejected setup may leave the data directory empty. Never start the
+    # service without a committed binding, including on the error path.
+    trap '[ ! -f /var/lib/hivra-workspace/runner.json ] || systemctl start hivra-workspace-runner.service' EXIT
     runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" /opt/hivra-workspace/current/bin/hivra-workspace-runner setup /var/lib/hivra-workspace
     ;;
   uninstall)
