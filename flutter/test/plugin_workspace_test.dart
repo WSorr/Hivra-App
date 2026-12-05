@@ -2401,6 +2401,14 @@ void main() {
       f.actions.clear();
       await start('start');
       expect(f.actions, ['start', 'open']);
+      final startExecution = f.executionSeen.lastWhere(
+        (execution) => execution['preparing_start'] == true,
+      );
+      expect(startExecution['preparing_start'], true);
+      expect(
+        startExecution['runner_generation'],
+        matches(RegExp(r'^[0-9a-f]{64}$')),
+      );
       expect((await f.state())['prepared_settings'], selection);
       final grant = (await runtime.readWorkspaceExecution(f.registry.record))!;
       expect(grant['scope']['interval_seconds'], 120);
@@ -2417,6 +2425,11 @@ void main() {
       await runtime.runScheduledWorkspaceCycle(
         f.registry.record,
         expectedRevision: grant['revision'] as int,
+      );
+      expect(f.executionSeen.last['preparing_start'], isNull);
+      expect(
+        f.executionSeen.last['runner_generation'],
+        startExecution['runner_generation'],
       );
       expect(f.sends, 1);
       expect(f.actions.where((a) => a == 'start'), hasLength(1));
@@ -4888,6 +4901,86 @@ void main() {
     expect(granted, {
       'default': {'api_key': 'trading-api', 'secret_key': 'saved-signer'},
     });
+  });
+  testWidgets(
+    'a visible inactive workspace refreshes its cursor through the status reader',
+    (tester) async {
+      final actions = <String>[];
+      var checks = 0;
+      var close = '16:35 UTC';
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'message': 'Last processed close: $close',
+        'execution': {'mode': 'local', 'enabled': true, 'running': true},
+        'host_connection': {'target': 'local'},
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              return view();
+            },
+            readWorkspaceStatus: () async {
+              checks++;
+              return view();
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:35 UTC'), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      close = '16:40 UTC';
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+      expect(checks, 1);
+      expect(actions, ['open']);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 30));
+      expect(checks, 1);
+      await tester.pumpWidget(const SizedBox());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    },
+  );
+  testWidgets('a visible VPS workspace refreshes its cycle within 15 seconds', (
+    tester,
+  ) async {
+    var checks = 0;
+    var cycle = '19:20 UTC';
+    Map<String, dynamic> view() => {
+      ...presentation(),
+      'message': 'Last remote cycle: $cycle',
+      'execution': {'mode': 'vps', 'enabled': true, 'running': true},
+      'host_connection': {'target': 'vps', 'host': 'isolated.example'},
+    };
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          runWorkspaceAction: (_, _) async => view(),
+          readWorkspaceStatus: () async {
+            checks++;
+            return view();
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Last remote cycle: 19:20 UTC'), findsOneWidget);
+    cycle = '19:25 UTC';
+    await tester.pump(const Duration(seconds: 14));
+    expect(checks, 0);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(checks, 1);
+    expect(find.text('Last remote cycle: 19:25 UTC'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
   });
   testWidgets(
     'permission form identifies an incomplete credential without exposing values',

@@ -23,6 +23,18 @@ class PluginWorkspaceRuntime {
   static final Map<String, Object> _scheduledGenerations = {};
   static final Map<String, Map<String, dynamic>> _cycleObservations = {};
   static const _executionFile = 'workspace-execution.v1.json';
+  static final String _processGeneration =
+      sha256.convert(_handoffNonce()).toString();
+
+  static String _runnerGeneration(Map<String, dynamic> control) =>
+      sha256
+          .convert(
+            utf8.encode(
+              '$_processGeneration:${control['owner']}:${control['plugin_id']}:'
+              '${control['revision']}:${control['package_digest']}',
+            ),
+          )
+          .toString();
   final WasmPluginRegistryService registry;
   final PluginHostApiService pluginHostApi;
   final CapsuleFileStore _fileStore;
@@ -187,6 +199,7 @@ class PluginWorkspaceRuntime {
     bool choiceAccessApproved = false,
     Future<void> Function(Map<String, dynamic>, Map<String, dynamic>?)?
     saveStart,
+    Map<String, dynamic>? preparingControl,
   }) async {
     final pluginId = record.pluginId!;
     final directory = await _fileStore.capsuleDirForHex(
@@ -263,6 +276,11 @@ class PluginWorkspaceRuntime {
             if (effectiveSettings.isNotEmpty) 'settings': effectiveSettings,
             'observed_at_ms': DateTime.now().toUtc().millisecondsSinceEpoch,
             'execution': {
+              if (choiceAccess == null && (preparingControl ?? current) != null)
+                'runner_generation': _runnerGeneration(
+                  (preparingControl ?? current)!,
+                ),
+              if (preparingControl != null) 'preparing_start': true,
               'enabled':
                   ownsExecution &&
                   current?['version'] == 2 &&
@@ -756,6 +774,7 @@ class PluginWorkspaceRuntime {
             record,
             startAction!,
             settings,
+            preparingControl: control,
             saveStart: (view, workspace) async {
               final prepared = view['schedule'];
               if (scope['action'] == null ||
