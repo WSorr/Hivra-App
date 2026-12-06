@@ -13,15 +13,34 @@ import 'capsule_file_store.dart';
 import 'plugin_host_api_service.dart';
 import 'wasm_plugin_registry_service.dart';
 
+class _BackgroundRead {
+  final String binding;
+  final String request;
+  Map<String, dynamic>? result;
+
+  _BackgroundRead(this.binding, this.request);
+}
+
 /// The single workspace executor shared by app and headless hosts.
 /// Credentials are host ports; package state remains opaque.
 class PluginWorkspaceRuntime {
+  static final String processGeneration = _newProcessGeneration();
+
+  static String _newProcessGeneration() {
+    final random = Random.secure();
+    return List.generate(
+      32,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
   static final Map<String, Future<void>> _workspaceTails = {};
   static final Map<String, PluginWorkspaceRuntime> _scheduledHosts = {};
   static final Map<String, Timer> _scheduledTimers = {};
   static final Map<String, String> _scheduledBindings = {};
   static final Map<String, Object> _scheduledGenerations = {};
   static final Map<String, Map<String, dynamic>> _cycleObservations = {};
+  static final Map<String, _BackgroundRead> _backgroundReads = {};
   static const _executionFile = 'workspace-execution.v1.json';
   static final String _processGeneration =
       sha256.convert(_handoffNonce()).toString();
@@ -59,6 +78,7 @@ class PluginWorkspaceRuntime {
   bool _schedulingClosed = false;
   final String executionHost;
   final String? executionIdentity;
+  final String? runnerGeneration;
 
   PluginWorkspaceRuntime({
     required this.registry,
@@ -73,12 +93,17 @@ class PluginWorkspaceRuntime {
     this.scheduleTimers = true,
     this.executionHost = 'local',
     this.executionIdentity,
+    this.runnerGeneration,
   }) : _fileStore = fileStore,
        _readActiveCapsuleRootHex = readActiveCapsuleRootHex,
        _readCredentials = readCredentials,
        _capabilities = capabilities ?? const PluginCapabilityDispatcher() {
     if (!{'local', 'vps'}.contains(executionHost)) {
       throw ArgumentError('Unsupported execution host');
+    }
+    if (runnerGeneration != null &&
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(runnerGeneration!)) {
+      throw ArgumentError('Invalid runner process generation');
     }
     if (executionHost == 'vps' &&
         (executionIdentity == null ||
@@ -197,6 +222,7 @@ class PluginWorkspaceRuntime {
     bool readOnly = false,
     Map<String, dynamic>? choiceAccess,
     bool choiceAccessApproved = false,
+    bool preparingStart = false,
     Future<void> Function(Map<String, dynamic>, Map<String, dynamic>?)?
     saveStart,
     Map<String, dynamic>? preparingControl,
@@ -280,7 +306,10 @@ class PluginWorkspaceRuntime {
                 'runner_generation': _runnerGeneration(
                   (preparingControl ?? current)!,
                 ),
-              if (preparingControl != null) 'preparing_start': true,
+              if (preparingStart ||
+                  preparingControl != null ||
+                  saveStart != null)
+                'preparing_start': true,
               'enabled':
                   ownsExecution &&
                   current?['version'] == 2 &&
@@ -493,16 +522,40 @@ class PluginWorkspaceRuntime {
                     control!['scope']['access'] as Map,
                   )
                   : <String, dynamic>{'version': 2, 'network': []});
-          result = await _capabilities.http(
-            request,
-            access: access,
-            readCredentials: () => secrets(request),
-            // A temporary chooser approval is bound to the displayed package.
-            authorize:
-                choiceAccessApproved
-                    ? () => bound('network.http')
-                    : () => accessFor(request),
-          );
+          if (request['background'] == true) {
+            if (readOnly ||
+                choiceAccess != null ||
+                control?['scope']?['action'] != action ||
+                request['method'] != 'GET' ||
+                request['credential'] != null ||
+                request['auth'] != null ||
+                request['body'] != null ||
+                request['headers'] != null) {
+              throw StateError(
+                'Background requests require a scheduled public GET',
+              );
+            }
+            await accessFor(request);
+            result = _pollBackgroundGet(
+              '$owner::$pluginId',
+              '$executionHost::$executionIdentity::${record.id}::$digest::'
+                  '$invocationRevision::$runnerGeneration',
+              request,
+              access,
+              () => accessFor(request),
+            );
+          } else {
+            result = await _capabilities.http(
+              request,
+              access: access,
+              readCredentials: () => secrets(request),
+              // A temporary chooser approval is bound to the displayed package.
+              authorize:
+                  choiceAccessApproved
+                      ? () => bound('network.http')
+                      : () => accessFor(request),
+            );
+          }
         case 'storage.read':
         case 'storage.write':
           await bound('state.plugin.read_write');
@@ -798,6 +851,46 @@ class PluginWorkspaceRuntime {
       return {'execution': _executionPresentation(control, null)};
     }
     return runWorkspaceAction(record: record, action: 'open');
+  }
+
+  Map<String, dynamic> _pollBackgroundGet(
+    String workspaceKey,
+    String binding,
+    Map<String, dynamic> request,
+    Map<String, dynamic> access,
+    Future<void> Function() authorize,
+  ) {
+    final transfer =
+        Map<String, dynamic>.from(request)
+          ..remove('id')
+          ..remove('continuation')
+          ..remove('background');
+    final fingerprint = jsonEncode(transfer);
+    final existing = _backgroundReads[workspaceKey];
+    if (existing != null && existing.binding == binding) {
+      if (existing.request != fingerprint) {
+        return {'outcome': 'not_dispatched', 'error': 'background_slot_busy'};
+      }
+      final ready = existing.result;
+      if (ready == null) return {'outcome': 'pending'};
+      _backgroundReads.remove(workspaceKey);
+      return ready;
+    }
+    final read = _BackgroundRead(binding, fingerprint);
+    _backgroundReads[workspaceKey] = read;
+    unawaited(() async {
+      final result = await _capabilities.http(
+        transfer,
+        access: access,
+        readCredentials:
+            () async => throw StateError('Background GET is public'),
+        authorize: authorize,
+      );
+      // Delivery is polled under the workspace lease. This task never writes
+      // workspace state and cannot publish a result for a replacement grant.
+      if (identical(_backgroundReads[workspaceKey], read)) read.result = result;
+    }());
+    return {'outcome': 'pending'};
   }
 
   static List<int> _handoffNonce() {
@@ -1151,6 +1244,7 @@ class PluginWorkspaceRuntime {
               record,
               startAction,
               Map<String, dynamic>.from(incoming['settings'] as Map),
+              preparingStart: true,
             );
           }
         }),
@@ -1551,64 +1645,74 @@ class PluginWorkspaceRuntime {
       return;
     }
     _scheduledTimers.remove(key)?.cancel();
+    _backgroundReads.remove(key);
     _cycleObservations.remove(key);
     final generation = Object();
     _scheduledBindings[key] = binding;
     _scheduledGenerations[key] = generation;
     _scheduledHosts[key] = this;
-    void arm({bool immediately = false}) {
-      _scheduledTimers[key] = Timer(
-        immediately
-            ? Duration.zero
-            : Duration(seconds: control['scope']['interval_seconds']),
-        () async {
+    final interval = Duration(seconds: control['scope']['interval_seconds']);
+    final fixedCadence = control['scope']['cadence'] == 'fixed';
+    void arm({Duration? delay}) {
+      _scheduledTimers[key] = Timer(delay ?? interval, () async {
+        final tick = Stopwatch()..start();
+        if (!identical(_scheduledGenerations[key], generation)) return;
+        if (!_isStillOwnedBy(owner)) {
+          _clearSchedule(key);
+          return;
+        }
+        try {
+          final current = await _readExecution(record, owner);
           if (!identical(_scheduledGenerations[key], generation)) return;
-          if (!_isStillOwnedBy(owner)) {
+          if (current == null || !workspaceExecutionIsActive(current)) {
             _clearSchedule(key);
             return;
           }
+          await runScheduledWorkspaceCycle(
+            record,
+            expectedRevision: control['revision'] as int,
+          );
+        } catch (_) {
+          if (!identical(_scheduledGenerations[key], generation)) return;
+          // Do not render network URLs, credentials or arbitrary provider text.
           try {
-            final current = await _readExecution(record, owner);
+            final latest = await _readExecution(record, owner);
             if (!identical(_scheduledGenerations[key], generation)) return;
-            if (current == null || !workspaceExecutionIsActive(current)) {
+            if (latest != null) {
+              _cycleObservations[key] = {
+                ...?_cycleObservations[key],
+                'last_error': 'Cycle unavailable; no unverified retry',
+              };
+            } else {
               _clearSchedule(key);
-              return;
             }
-            await runScheduledWorkspaceCycle(
-              record,
-              expectedRevision: control['revision'] as int,
-            );
           } catch (_) {
-            if (!identical(_scheduledGenerations[key], generation)) return;
-            // Do not render network URLs, credentials or arbitrary provider text.
-            try {
-              final latest = await _readExecution(record, owner);
-              if (!identical(_scheduledGenerations[key], generation)) return;
-              if (latest != null) {
-                _cycleObservations[key] = {
-                  ...?_cycleObservations[key],
-                  'last_error': 'Cycle unavailable; no unverified retry',
-                };
-              } else {
-                _clearSchedule(key);
-              }
-            } catch (_) {
-              if (identical(_scheduledGenerations[key], generation)) {
-                _clearSchedule(key);
-              }
+            if (identical(_scheduledGenerations[key], generation)) {
+              _clearSchedule(key);
             }
           }
-          if (identical(_scheduledGenerations[key], generation) &&
-              identical(_scheduledHosts[key], this)) {
-            arm();
-          }
-        },
-      );
+        }
+        if (identical(_scheduledGenerations[key], generation) &&
+            identical(_scheduledHosts[key], this)) {
+          arm(
+            delay:
+                fixedCadence
+                    ? Duration(
+                      microseconds:
+                          interval.inMicroseconds -
+                          tick.elapsedMicroseconds.remainder(
+                            interval.inMicroseconds,
+                          ),
+                    )
+                    : null,
+          );
+        }
+      });
     }
 
     // Explicit Start wakes the package now. Reopening/resuming only restores
     // the interval; service history and cooldowns remain package concerns.
-    arm(immediately: runImmediately);
+    arm(delay: runImmediately ? Duration.zero : null);
   }
 
   static void _clearSchedule(String key) {
@@ -1616,6 +1720,7 @@ class PluginWorkspaceRuntime {
     _scheduledBindings.remove(key);
     _scheduledGenerations.remove(key);
     _scheduledTimers.remove(key)?.cancel();
+    _backgroundReads.remove(key);
     _cycleObservations.remove(key);
   }
 

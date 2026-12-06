@@ -110,6 +110,26 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     if (state == AppLifecycleState.resumed) _refreshVisibleStatus();
   }
 
+  bool _canPollStatus(Map<String, dynamic>? view) {
+    if (view == null) return false;
+    final connection = view['host_connection'];
+    if (connection?['target'] == 'vps') {
+      if (connection['revocation_unconfirmed'] == true) return false;
+      switch (connection['health']) {
+        case 'unavailable':
+          // A retained view cannot tell us whether the VPS is still running.
+          // Keep the bound, read-only status check alive through an outage.
+          return connection['saved'] == true &&
+              widget.readWorkspaceStatus != null;
+        case 'replaced':
+        case 'not_started':
+        case 'detached':
+          return false;
+      }
+    }
+    return view['execution']?['running'] == true;
+  }
+
   void _refreshVisibleStatus() {
     // A desktop window may remain visible while another app owns focus.
     final visible =
@@ -119,7 +139,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         visible &&
         ModalRoute.of(context)?.isCurrent == true &&
         _supportsExecution &&
-        _view?['execution']?['running'] == true &&
+        _canPollStatus(_view) &&
         !_actionResultVisible &&
         !_busy &&
         !_choosing &&
@@ -191,13 +211,20 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                 _error == previousError));
     final submitSettings =
         action != 'open' && selectedAction?['settings'] != false;
-    if (hostAction == 'workspace.authorize' &&
-        !_hasAccess(Map<String, dynamic>.from(_view!['access'] as Map))) {
+    final publicAccess = selectedAction?['public_access'] as Map?;
+    if (publicAccess != null && _assignedToVps) return;
+    final actionAccess =
+        publicAccess ??
+        (hostAction == 'workspace.authorize' ? _view!['access'] as Map : null);
+    if (actionAccess != null &&
+        !_hasAccess(actionAccess.cast<String, dynamic>())) {
       setState(() => _choosing = true);
       try {
         final granted = await _authorize(
-          Map<String, dynamic>.from(_view!['access'] as Map),
+          actionAccess.cast<String, dynamic>(),
           settings: submitSettings ? _settings() : const {},
+          publicReadLabel:
+              publicAccess == null ? null : selectedAction!['label'] as String,
         );
         if (!granted) return;
       } catch (error) {
@@ -263,7 +290,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ? _view!['execution']['expires_at_ms'] as int?
                     : DateTime.now().millisecondsSinceEpoch + duration,
             expectedRevision: _view!['execution']['revision'] as int?,
-            approvedScope: {...scope, 'access': _view!['execution']['access']},
+            approvedScope: scope,
             settings: settings,
           );
         }
@@ -305,9 +332,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       });
       _refresh?.cancel();
       _refresh = null;
-      if (_supportsExecution &&
-          view['execution']?['running'] == true &&
-          !_actionResultVisible) {
+      if (_supportsExecution && _canPollStatus(view) && !_actionResultVisible) {
         _refresh = Timer.periodic(
           const Duration(seconds: 15),
           (_) => _refreshVisibleStatus(),
@@ -336,11 +361,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
 
   bool _isSavedView(Map view) {
     final connection = view['host_connection'];
-    return const {
-          'replaced',
-          'unavailable',
-          'package_updated',
-        }.contains(connection?['health']) ||
+    return const {'replaced', 'unavailable'}.contains(connection?['health']) ||
         (connection?['target'] == 'vps' &&
             connection?['health'] == 'not_started');
   }
@@ -637,9 +658,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     ),
   ].join('\n\n');
 
+  bool get _revocationUnconfirmed =>
+      _view?['host_connection']?['revocation_unconfirmed'] == true;
+
   bool _hasAccess(Map<String, dynamic> requested) {
     final execution = _view?['execution'];
-    if (execution is! Map ||
+    if (_revocationUnconfirmed ||
+        execution is! Map ||
         execution['active'] != true ||
         execution['enabled'] != true ||
         execution['access'] is! Map) {
@@ -684,12 +709,20 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     Map<String, dynamic>? scope,
     Map<String, dynamic> settings = const {},
     bool forChoice = false,
+    String? publicReadLabel,
     String initialDurationHours = '',
   }) async {
     final configure = widget.configureExecution;
     if (configure == null) throw StateError('Owner permissions unavailable');
     final generation = _presentationGeneration;
-    final expectedRevision = _view?['execution']?['revision'] as int?;
+    final execution = _view?['execution'] as Map?;
+    final expectedRevision = execution?['revision'] as int?;
+    final retainedScope =
+        publicReadLabel != null &&
+                execution?['active'] == true &&
+                execution?['enabled'] == true
+            ? (execution?['scope'] as Map?)
+            : null;
     final declarations = access['credentials'] as Map? ?? const {};
     if (forChoice && declarations.isNotEmpty) {
       throw StateError('Local choices require public read access');
@@ -791,7 +824,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           }
         }
       }
-      if (!forChoice && !untilRevoked && _permissionDurationMs(hours) == null) {
+      if (!forChoice &&
+          retainedScope == null &&
+          !untilRevoked &&
+          _permissionDurationMs(hours) == null) {
         return _permissionDurationError;
       }
       return null;
@@ -921,7 +957,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                     ? 'Connect secrets to this Capsule in Keychain first.'
                                     : 'Choose Add new secret to save a connection in secure storage.',
                               ),
-                            if (!forChoice)
+                            if (!forChoice && retainedScope == null)
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: const Text('Until revoked'),
@@ -930,7 +966,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                     (value) =>
                                         update(() => untilRevoked = value),
                               ),
-                            if (!forChoice && !untilRevoked)
+                            if (!forChoice &&
+                                retainedScope == null &&
+                                !untilRevoked)
                               TextFormField(
                                 initialValue: hours,
                                 decoration: const InputDecoration(
@@ -947,8 +985,14 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             Text(
                               forChoice
                                   ? 'Allow public reads while this choice is open.'
+                                  : publicReadLabel != null
+                                  ? 'Allow $publicReadLabel to read public data.'
                                   : 'This permission covers the plugin workflow. The plugin handles service logic; the service owns its account state. Revocation blocks new requests and cannot undo accepted actions.',
                             ),
+                            if (retainedScope != null)
+                              const Text(
+                                'This access uses the current permission expiration.',
+                              ),
                             if (permissionIssue() case final issue?) ...[
                               const SizedBox(height: 12),
                               Text(
@@ -1007,27 +1051,47 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         selected[targets[i].$1]![targets[i].$2] = saved[i]['id']!;
       }
     }
+    final retainedAccess = retainedScope?['access'] as Map?;
+    final approvedScope =
+        retainedAccess == null
+            ? scope ??
+                ({
+                  if (_view?['execution']?['running'] == true)
+                    ...?_view?['execution']?['scope'] as Map?,
+                  'version': 2,
+                  'access': access,
+                  'description':
+                      _view?['execution']?['scope']?['description'] ??
+                      'Owner-granted plugin access',
+                }..remove('start_action'))
+            : <String, dynamic>{
+              ...retainedScope!.cast<String, dynamic>(),
+              'access': {
+                ...retainedAccess,
+                'network': [
+                  ...retainedAccess['network'] as List,
+                  for (final read in access['network'] as List)
+                    if (!PluginCapabilityDispatcher.allows(retainedAccess, {
+                      'url': read['origin'],
+                      'method': 'GET',
+                    }))
+                      read,
+                ],
+              },
+            };
     final view = await configure(
       enabled: true,
       expiresAtMs:
-          untilRevoked
+          retainedAccess != null
+              ? execution!['expires_at_ms'] as int?
+              : untilRevoked
               ? null
               : DateTime.now().millisecondsSinceEpoch +
                   _permissionDurationMs(hours)!,
       expectedRevision: expectedRevision,
-      approvedScope:
-          scope ??
-          ({
-            if (_view?['execution']?['running'] == true)
-              ...?_view?['execution']?['scope'] as Map?,
-            'version': 2,
-            'access': access,
-            'description':
-                _view?['execution']?['scope']?['description'] ??
-                'Owner-granted plugin access',
-          }..remove('start_action')),
-      credentialBindings: selected,
-      settings: settings,
+      approvedScope: approvedScope,
+      credentialBindings: retainedAccess == null ? selected : null,
+      settings: retainedAccess == null ? settings : const {},
     );
     if (!mounted || generation != _presentationGeneration) return false;
     setState(() => _view = view);
@@ -1238,7 +1302,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         expiry <= DateTime.now().millisecondsSinceEpoch;
     final revokeControl =
         widget.configureExecution != null &&
-                (_observationUnavailable || execution?['active'] == true)
+                (_observationUnavailable ||
+                    _revocationUnconfirmed ||
+                    execution?['active'] == true)
             ? OutlinedButton(
               onPressed: _choosing ? null : () => _stopExecution(revoke: true),
               style: OutlinedButton.styleFrom(foregroundColor: colors.error),
@@ -1248,17 +1314,18 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final message = _busy ? 'Working…' : view?['message'] as String? ?? '';
     final messageLines = message.split('\n');
     final actions =
-        (view?['actions'] as List? ?? const [])
-            .cast<Map>()
-            .where(
-              (a) =>
-                  _supportsExecution ||
+        (view?['actions'] as List? ?? const []).cast<Map>().where((action) {
+          final host = action['host'];
+          return (action['public_access'] == null || !_assignedToVps) &&
+              (_supportsExecution ||
                   !const {
                     'workspace.start',
                     'workspace.stop',
-                  }.contains(a['host']),
-            )
-            .toList();
+                  }.contains(host)) &&
+              (!_observationUnavailable ||
+                  host == 'workspace.stop' ||
+                  (_remoteSelected && host == 'workspace.start'));
+        }).toList();
     final startAccess = view?['schedule']?['access'];
     final showNextStartDuration =
         _remoteSelected &&
@@ -1279,14 +1346,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             widget.connectVps != null &&
             view?['host_connection']?['saved'] == true);
     final connectionHealth = view?['host_connection']?['health'];
+    final assignmentReplaced = connectionHealth == 'replaced';
     final health = switch (connectionHealth) {
       'not_started' => 'No running assignment on this VPS',
       'setup_unconfirmed' => 'No assignment started from this Capsule',
       'running' => 'VPS process is running',
       'detached' => 'Execution authority ended',
-      'replaced' => 'Previous assignment replaced',
       'unavailable' => 'Previous assignment unavailable',
-      'package_updated' => 'Package updated',
       _ => 'Checking connection',
     };
 
@@ -1330,10 +1396,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       final VoidCallback? onPressed =
           action['host'] == 'workspace.stop'
               ? () => _run(action['id'] as String)
-              : _busy ||
-                  _choosing ||
-                  (_observationUnavailable &&
-                      (!_remoteSelected || action['host'] != 'workspace.start'))
+              : _busy || _choosing
               ? null
               : () => _run(action['id'] as String);
       final key = ValueKey('plugin-action-${action['id']}');
@@ -1402,10 +1465,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ),
                   if (_observationUnavailable && revokeControl != null)
                     revokeControl,
-                  if ((view == null ||
-                          (_observationUnavailable &&
-                              connectionHealth != 'package_updated')) &&
-                      !_busy)
+                  if ((view == null || _observationUnavailable) && !_busy)
                     OutlinedButton(
                       onPressed: _choosing ? null : () => _run('open'),
                       child: Text(
@@ -1434,6 +1494,38 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ),
                   if (view != null) ...[
                     panel(statusTitle, [
+                      if (_observationUnavailable) ...[
+                        Text(
+                          assignmentReplaced
+                              ? 'Assignment replaced'
+                              : 'Stale data',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            color: colors.error,
+                          ),
+                        ),
+                        Text(switch (connectionHealth) {
+                          'not_started' =>
+                            'Use Revoke plugin permissions to clear the saved assignment.',
+                          'replaced' =>
+                            'This Capsule’s saved assignment is no longer current on the VPS. '
+                                'Open the current assignment on the device that started it to see its status and last cycle.',
+                          _ =>
+                            'Current VPS status is unavailable. The VPS may continue running while the app is disconnected.',
+                        }),
+                        if (accessExpired)
+                          Text(
+                            'Saved permission expired at ${_displayTime(expiry)}.',
+                          ),
+                        const SizedBox(height: 12),
+                      ],
+                      if (_revocationUnconfirmed)
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            'Permissions revoked on this device. The VPS has '
+                            'not confirmed the stop. Use Revoke plugin permissions to retry.',
+                          ),
+                        ),
                       if (_edited) ...[
                         Text(
                           'Changes not applied. The observation below uses the previous settings.',
@@ -1447,7 +1539,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           switch (view['host_connection']['target']) {
                             'vps' =>
                               _observationUnavailable
-                                  ? 'Previous assignment: VPS ${view['host_connection']['host'] ?? ''}'
+                                  ? 'Last known location: VPS ${view['host_connection']['host'] ?? ''}'
                                   : 'Execution location: VPS ${view['host_connection']['host'] ?? ''}',
                             'local' => 'Execution location: This device',
                             _ => 'Execution location unavailable',
@@ -1463,8 +1555,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             'Local execution requires this app to stay open.',
                           ),
                         ],
-                        if (view['host_connection']['target'] == 'vps' ||
-                            view['host_connection']['host'] != null) ...[
+                        if (!assignmentReplaced &&
+                            (!_observationUnavailable ||
+                                connectionHealth != 'running') &&
+                            (view['host_connection']['target'] == 'vps' ||
+                                view['host_connection']['host'] != null)) ...[
                           const SizedBox(height: 6),
                           Text(
                             view['host_connection']['target'] == 'vps'
@@ -1477,6 +1572,15 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                   'setup_unconfirmed')
                             Text(health, style: theme.textTheme.bodySmall),
                         ],
+                        if (!assignmentReplaced &&
+                            view['host_connection']['package_updated'] == true)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 6),
+                            child: Text(
+                              'Start applies the installed package to this VPS. '
+                              'Status refers to the previous assignment.',
+                            ),
+                          ),
                         if (widget.connectVps != null) ...[
                           const SizedBox(height: 12),
                           Wrap(
@@ -1521,23 +1625,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           ),
                         ],
                         const SizedBox(height: 12),
-                      ],
-                      if (_observationUnavailable) ...[
-                        Text(switch (connectionHealth) {
-                          'not_started' =>
-                            'Use Revoke plugin permissions to clear the saved assignment.',
-                          'package_updated' =>
-                            'Confirm Start to replace the previous VPS assignment with this version.',
-                          'replaced' =>
-                            'This assignment was replaced. Saved data below belongs to your previous assignment. Start creates a new assignment on this VPS.',
-                          _ =>
-                            'Current VPS status is unavailable. The assignment may have been replaced from another device. Saved data below is not the current VPS workflow. Connection loss does not stop remote execution.',
-                        }, style: TextStyle(color: colors.error)),
-                        const SizedBox(height: 12),
-                        if (accessExpired)
-                          Text(
-                            'Saved permission expired at ${_displayTime(expiry)}.',
-                          ),
                       ],
                       if (!_observationUnavailable &&
                           _supportsExecution &&
@@ -1636,6 +1723,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           else
                             SelectableText(execution['last_result'] as String),
                         ],
+                        if (_assignedToVps &&
+                            execution['running'] == true &&
+                            execution['last_checked_at_ms'] == null &&
+                            execution['last_result'] == null)
+                          const Text('No completed cycle reported by the VPS.'),
                       ],
                       const SizedBox(height: 16),
                       if (view['summary'] is String &&
@@ -1649,21 +1741,23 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ),
                         const SizedBox(height: 18),
                       ],
-                      SelectableText(
-                        messageLines.first,
-                        style: theme.textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w500,
-                          height: 1.3,
-                        ),
-                      ),
-                      if (messageLines.length > 1) ...[
-                        const SizedBox(height: 12),
+                      if (!_observationUnavailable || _busy) ...[
                         SelectableText(
-                          messageLines.skip(1).join('\n'),
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            height: 1.6,
+                          messageLines.first,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w500,
+                            height: 1.3,
                           ),
                         ),
+                        if (messageLines.length > 1) ...[
+                          const SizedBox(height: 12),
+                          SelectableText(
+                            messageLines.skip(1).join('\n'),
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              height: 1.6,
+                            ),
+                          ),
+                        ],
                       ],
                     ], icon: Icons.insights_outlined),
                     if (primaryFields.isNotEmpty || hasAdvanced)

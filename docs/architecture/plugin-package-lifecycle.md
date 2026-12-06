@@ -53,9 +53,13 @@ is recovery work and cannot roll back or invalidate the committed record.
   Superseded package deletion occurs only after the new registry is durable.
 - A successful install cancels local scheduling for the superseded package.
   The previous VPS grant keeps its original package binding. Opening the new
-  version presents the saved workspace without contacting the previous runner.
-  The owner can confirm Start with the new version's access on the assigned VPS.
-  That Start validates the target and uses the existing replacement path.
+  version reads the status and last completed cycle of that assignment using
+  the existing authenticated status request. A failed read shows stale data.
+  A confirmed replacement has its own status and exposes no cycle results from
+  the new assignment.
+  The installed package supplies the configuration for the next Start. The
+  owner can confirm that Start with the installed version's access on the
+  assigned VPS, using the existing replacement path.
 
 ## Remove
 

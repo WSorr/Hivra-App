@@ -66,7 +66,12 @@ Future<void> main(List<String> args) async {
       dataDirs: UserVisibleDataDirectoryService(runtimeRootOverride: root.path),
     );
     phase = 'native_runtime';
-    final runtime = WorkspaceRunner.runtimeFor(root, config, registry);
+    final runtime = WorkspaceRunner.runtimeFor(
+      root,
+      config,
+      registry,
+      runnerGeneration: WorkspaceRunner.processGeneration,
+    );
     final runner = WorkspaceRunner(
       root: root,
       runtime: runtime,
@@ -110,6 +115,9 @@ class WorkspaceRunner {
   static const _socketName = 'runner.sock';
   static const _executionControls = workspaceHandoffRevocationControls;
   static final Set<String> _ownedRoots = {};
+  static String get processGeneration =>
+      PluginWorkspaceRuntime.processGeneration;
+
   final Directory root;
   final PluginWorkspaceRuntime runtime;
   final WasmPluginRegistryService registry;
@@ -136,6 +144,7 @@ class WorkspaceRunner {
     Map<String, dynamic> config,
     WasmPluginRegistryService registry, {
     bool scheduleTimers = true,
+    String? runnerGeneration,
   }) {
     final dirs = UserVisibleDataDirectoryService(
       runtimeRootOverride: root.path,
@@ -157,6 +166,7 @@ class WorkspaceRunner {
       scheduleTimers: scheduleTimers,
       executionHost: 'vps',
       executionIdentity: config['executor_id'] as String,
+      runnerGeneration: runnerGeneration,
       readCredentials: ({required owner, required pluginId}) async {
         final stored = await _readPrivateJson(
           File('${root.path}/credentials.json'),

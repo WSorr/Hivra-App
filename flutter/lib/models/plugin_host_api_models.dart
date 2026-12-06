@@ -271,6 +271,7 @@ void validateWorkspaceExecutionSchedule(Map<String, dynamic> scope) {
                 scope['interval_seconds'] < 1 ||
                 scope['interval_seconds'] > 3600)) ||
         scope['access'] is! Map ||
+        (scope['cadence'] != null && scope['cadence'] != 'fixed') ||
         scope['description'] is! String ||
         (scope['description'] as String).length > 2048 ||
         utf8.encode(jsonEncode(scope)).length > 6144) {

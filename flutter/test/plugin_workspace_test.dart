@@ -331,6 +331,9 @@ void main() {
             fixtures == null ? f.origin : 'https://open-api.bingx.com';
         var catalogReads = 0;
         var reachable = false;
+        var oldRunnerReachable = false;
+        var wrongHandoff = false;
+        const completedAt = 1795968000000;
         final remote = PluginWorkspaceRemoteService(
           files: f.files,
           vault: ports,
@@ -342,6 +345,36 @@ void main() {
             final operation = command == 'request' ? body['command'] : command;
             calls.add(operation as String);
             expect(operation, isIn(['status', 'setup', 'adopt']));
+            if (oldRunnerReachable) {
+              expect(operation, 'status');
+              expect(body['owner'], f.owner);
+              expect(body['executor_id'], executorId);
+              expect(body['package_digest'], oldBinding['package_digest']);
+              final handoff = checkpoint['execution']['handoff_id'];
+              expect(body['handoff_id'], handoff);
+              return jsonEncode({
+                'ok': true,
+                'result': {
+                  'binding': binding,
+                  'handoff_id': wrongHandoff ? 'a' * 64 : handoff,
+                  'runner': {'state': 'running', 'execution_controls': 5},
+                  'view': {
+                    'summary': 'Previous assignment settings',
+                    'details': 'Previous assignment evidence',
+                    'execution': {
+                      'active': true,
+                      'enabled': true,
+                      'running': true,
+                      'revision': 100,
+                      'access': oldScope['access'],
+                      'credentials': oldReferences,
+                      'last_checked_at_ms': completedAt,
+                      'last_result': 'Previous assignment finished a cycle',
+                    },
+                  },
+                },
+              });
+            }
             if (!reachable) {
               throw const SocketException('Isolated runner unavailable');
             }
@@ -467,14 +500,46 @@ void main() {
         expect(updated.pluginVersion, '0.2.9');
         expect(updated.id, isNot(old.id));
         final reopened = module();
-        final view = await reopened.runWorkspaceAction(
+        final offline = await reopened.runWorkspaceAction(
           record: updated,
           action: 'open',
         );
-        expect(view['host_connection']['health'], 'package_updated');
-        expect(view['execution']['active'], isFalse);
-        expect(view['execution']['running'], isFalse);
+        expect(offline['host_connection']['health'], 'unavailable');
+        expect(offline['execution']['running'], isNull);
+        expect(calls, ['status']);
+        calls.clear();
+        oldRunnerReachable = true;
+        final view = await module().runWorkspaceAction(
+          record: updated,
+          action: 'open',
+        );
+        expect(view['host_connection']['health'], 'running');
+        expect(view['host_connection']['package_updated'], isTrue);
+        expect(view['summary'], 'Previous assignment settings');
+        expect(view['details'], 'Previous assignment evidence');
+        expect(view['execution']['active'], isTrue);
+        expect(view['execution']['running'], isTrue);
+        expect(view['execution']['last_checked_at_ms'], completedAt);
+        expect(
+          view['execution']['last_result'],
+          'Previous assignment finished a cycle',
+        );
+        expect(view['execution']['revision'], offline['execution']['revision']);
+        expect(view['execution']['access'], isNull);
+        expect(view['execution']['credentials'], isNull);
         expect(view['actions'], hasLength(1));
+        expect(calls, ['status']);
+        calls.clear();
+        wrongHandoff = true;
+        final mismatched = await reopened.runWorkspaceAction(
+          record: updated,
+          action: 'open',
+        );
+        expect(mismatched['host_connection']['health'], 'unavailable');
+        expect(mismatched['execution']['last_result'], isNull);
+        expect(calls, ['status']);
+        calls.clear();
+        oldRunnerReachable = false;
         final choice =
             fixtures == null
                 ? {
@@ -545,8 +610,7 @@ void main() {
           record: updated,
           action: 'open',
         );
-        expect(calls.first, 'status');
-        expect(calls.where((operation) => operation != 'status'), ['adopt']);
+        expect(calls, ['status']);
         expect(started['host_connection']['health'], 'running');
         expect(started['execution']['running'], isTrue);
         expect(
@@ -568,10 +632,7 @@ void main() {
           expectedRevision: started['execution']['revision'] as int,
         );
         expect(second['execution']['running'], isTrue);
-        expect(calls.where((operation) => operation != 'status'), [
-          'setup',
-          'adopt',
-        ]);
+        expect(calls.where((operation) => operation != 'status'), ['setup']);
         expect(runnerGrant!['handoff_id'], isNot(firstHandoff));
         expect(runnerGrant!['settings'], newSettings);
         if (fixtures != null) {
@@ -1142,15 +1203,22 @@ void main() {
     },
   );
 
-  testWidgets('updated package requires confirmation on the saved VPS', (
+  testWidgets('updated package shows status and confirms Start', (
     tester,
   ) async {
     final pending = {
       ...presentation(),
-      'execution': {'active': false, 'revision': 7},
+      'execution': {
+        'active': true,
+        'running': true,
+        'revision': 7,
+        'last_checked_at_ms': 1795968000000,
+        'last_result': 'Previous assignment finished a cycle',
+      },
       'host_connection': {
         'target': 'vps',
-        'health': 'package_updated',
+        'health': 'running',
+        'package_updated': true,
         'saved': true,
         'host': 'runner.invalid',
       },
@@ -1193,7 +1261,15 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Package updated'), findsOneWidget);
+    expect(find.text('VPS process is running'), findsOneWidget);
+    expect(find.text('Stale data'), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('Previous assignment finished a cycle'),
+      150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.textContaining('Last completed cycle:'), findsOneWidget);
+    expect(find.text('Previous assignment finished a cycle'), findsOneWidget);
     final start = find.text('Start Jack on VPS runner.invalid');
     expect(start, findsOneWidget);
     expect(starts, 0);
@@ -1209,6 +1285,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('plugin-confirm-permissions')));
     await tester.pumpAndSettle();
     expect(starts, 1);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets(
@@ -1370,6 +1447,7 @@ void main() {
           }
           final ports = UnusedWorkspacePorts();
           final commands = <String>[];
+          var statusReachable = false;
           final module = PluginRuntimeModule(
             registry: f.registry,
             sourceCatalog: const WasmPluginSourceCatalogService(),
@@ -1383,9 +1461,37 @@ void main() {
               vault: ports,
               registry: f.registry,
               requestTransport: (c, command, input) async {
-                commands.add(
-                  (jsonDecode(utf8.decode(input)) as Map)['command'] as String,
-                );
+                final request = jsonDecode(utf8.decode(input)) as Map;
+                commands.add(request['command'] as String);
+                if (statusReachable) {
+                  expect(command, 'request');
+                  expect(request['command'], 'status');
+                  expect(
+                    request['handoff_id'],
+                    checkpoint['execution']['handoff_id'],
+                  );
+                  return jsonEncode({
+                    'ok': true,
+                    'result': {
+                      'binding': {
+                        for (final key in [
+                          'owner',
+                          'plugin_id',
+                          'executor_id',
+                          'package_id',
+                          'package_digest',
+                        ])
+                          key: request[key],
+                      },
+                      'handoff_id': request['handoff_id'],
+                      'runner': {'state': 'running', 'execution_controls': 6},
+                      'view': {
+                        ...presentation(),
+                        'execution': {'running': true, 'revoked': false},
+                      },
+                    },
+                  });
+                }
                 throw const SocketException('VPS unavailable');
               },
             ),
@@ -1430,6 +1536,27 @@ void main() {
             );
           }
           expect(commands, connected ? ['status'] : isEmpty);
+          if (fault == 'unavailable') {
+            commands.clear();
+            statusReachable = true;
+            final observation = await module.runWorkspaceAction(
+              record: f.registry.record,
+              action: 'open',
+            );
+            expect(commands, ['status']);
+            expect(
+              observation['host_connection']['revocation_unconfirmed'],
+              isTrue,
+            );
+            expect(observation['execution']['running'], isTrue);
+            expect(
+              (await local.readWorkspaceExecution(
+                f.registry.record,
+                enforceHost: false,
+              ))?['revoked'],
+              isTrue,
+            );
+          }
           expect(f.sends, 0);
           expect(f.actions, everyElement('open'));
         } finally {
@@ -1570,7 +1697,7 @@ void main() {
         );
         final calls = <String>[];
         var removeDuringReturn = false;
-        var observation = 'replaced-on-adopt';
+        var observation = 'replaced';
         const observationError = 'Test observation unavailable';
         final unused = UnusedWorkspacePorts();
         final remote = PluginWorkspaceRemoteService(
@@ -1584,20 +1711,16 @@ void main() {
             );
             final operation = input['command'] as String;
             calls.add(operation);
-            if (observation == 'legacy' && operation == 'adopt') {
+            if (observation == 'legacy' && operation == 'status') {
               throw StateError(
                 'VPS operation failed; no remote success acknowledged',
               );
             }
             final response = switch ((observation, operation)) {
-              ('replaced-on-status' || 'unobserved' || 'ready', 'adopt') => {
-                'binding': oldBinding,
-                'runner': {'state': 'running', 'execution_controls': 4},
-                'view': null,
-              },
               ('unobserved' || 'ready', 'status') => {
                 'binding': oldBinding,
-                'runner': {'state': 'running', 'execution_controls': 4},
+                'handoff_id': input['handoff_id'],
+                'runner': {'state': 'running', 'execution_controls': 6},
                 'view':
                     observation == 'ready'
                         ? {...presentation(), 'title': 'Fresh VPS view'}
@@ -1626,12 +1749,11 @@ void main() {
         final retainedWorkspace = await f.state();
         f.newSchema = true;
         f.requestOnOpen = true;
-        for (final (scenario, health, commands) in const [
-          ('replaced-on-adopt', 'replaced', ['adopt', 'status']),
-          ('legacy', 'unavailable', ['adopt']),
-          ('replaced-on-status', 'replaced', ['adopt', 'status', 'status']),
-          ('unobserved', 'unavailable', ['adopt', 'status']),
-          ('ready', 'running', ['adopt', 'status']),
+        for (final (scenario, health) in const [
+          ('replaced', 'replaced'),
+          ('legacy', 'unavailable'),
+          ('unobserved', 'unavailable'),
+          ('ready', 'running'),
         ]) {
           observation = scenario;
           calls.clear();
@@ -1657,7 +1779,7 @@ void main() {
           if (scenario != 'ready') {
             expect(view['execution']['running'], isFalse);
           }
-          expect(calls, commands);
+          expect(calls, ['status']);
           expect(await f.state(), retainedWorkspace);
           expect(
             await serverFiles.files.readPluginState(
@@ -1671,7 +1793,7 @@ void main() {
         expect(f.sends, 0);
         f.newSchema = false;
         f.requestOnOpen = false;
-        observation = 'replaced-on-adopt';
+        observation = 'replaced';
         calls.clear();
         removeDuringReturn = true;
         await expectLater(
@@ -2437,6 +2559,78 @@ void main() {
     },
   );
 
+  for (final host in ['local', 'vps']) {
+    test(
+      'scheduled background GET yields and is delivered once on a later $host tick',
+      () async {
+        final f = await Fixture.create();
+        addTearDown(f.close);
+        f.method = 'GET';
+        f.extraRequest = {'background': true};
+        final began = Completer<void>();
+        final transport = Completer<void>();
+        f.onSend = () async {
+          if (!began.isCompleted) began.complete();
+          await transport.future;
+        };
+        f.onReadSecrets =
+            () async => fail('Public history requested credentials');
+        await f.enable();
+        final executor = 'e' * 64;
+        if (host == 'vps') {
+          await f.changeGrant((grant) {
+            grant['executor'] = 'vps';
+            grant['executor_id'] = executor;
+          });
+        }
+        final runtime = f.runtime(
+          executionHost: host,
+          executionIdentity: host == 'vps' ? executor : null,
+        );
+        Future<void> cycle() async {
+          await runtime
+              .runScheduledWorkspaceCycle(f.registry.record)
+              .timeout(const Duration(seconds: 2));
+        }
+
+        await cycle();
+        await began.future.timeout(const Duration(seconds: 2));
+        await cycle();
+        expect(f.received.map((r) => r['outcome']), ['pending', 'pending']);
+        expect(f.sends, 1);
+        transport.complete();
+        await cycle();
+        expect(f.received.last['outcome'], 'response');
+        expect(f.received.last['body'], 'arbitrary service bytes');
+        expect(f.sends, 1);
+        await cycle();
+        expect(f.received.last['outcome'], 'pending');
+        expect(f.sends, 2);
+        // Each run action and continuation still passed through the serial state lease.
+        expect((await f.state())['private_schema'], {'pending': true});
+      },
+    );
+  }
+
+  test('a background request cannot use a signed or mutating grant', () async {
+    final f = await Fixture.create();
+    addTearDown(f.close);
+    f.extraRequest = {'background': true};
+    await f.enable();
+    final runtime = f.runtime();
+    await expectLater(
+      runtime.runScheduledWorkspaceCycle(f.registry.record),
+      throwsStateError,
+    );
+    f.method = 'GET';
+    f.credential = 'default';
+    await expectLater(
+      runtime.runScheduledWorkspaceCycle(f.registry.record),
+      throwsStateError,
+    );
+    expect(f.sends, 0);
+  });
+
   test(
     'Start wakes the package immediately; observation never starts a second cycle',
     () async {
@@ -2910,7 +3104,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.text(switch (health) {
-            'replaced' => 'Previous assignment replaced',
+            'replaced' => 'Assignment replaced',
             'unavailable' => 'Previous assignment unavailable',
             _ => 'VPS process is running',
           }),
@@ -3498,6 +3692,89 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Last successful cycle:'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'VPS status distinguishes a lost connection from a replaced assignment',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final actions = <String>[];
+      var health = 'running';
+      var hasCompletedCycle = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              final reachable = health == 'running';
+              return {
+                ...presentation(),
+                'message': 'Jack is running',
+                'summary': 'ETH-USDT',
+                'host_connection': {
+                  'target': 'vps',
+                  'host': 'server.example',
+                  'health': health,
+                },
+                'execution': {
+                  'running': reachable,
+                  'active': reachable,
+                  if (hasCompletedCycle) ...{
+                    'last_checked_at_ms': 1793750978108,
+                    'last_result': 'Waiting for an eligible entry',
+                  },
+                },
+                'actions': [
+                  if (!reachable) {'id': 'inspect', 'label': 'Preview market'},
+                ],
+              };
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Current status'), findsOneWidget);
+      expect(
+        find.text('No completed cycle reported by the VPS.'),
+        findsOneWidget,
+      );
+
+      hasCompletedCycle = true;
+      await tester.pump(const Duration(seconds: 60));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Last completed cycle:'), findsOneWidget);
+      expect(find.text('Waiting for an eligible entry'), findsOneWidget);
+
+      health = 'unavailable';
+      await tester.pump(const Duration(seconds: 60));
+      await tester.pumpAndSettle();
+      expect(find.text('Stale data'), findsOneWidget);
+      expect(find.text('ETH-USDT'), findsOneWidget);
+      expect(find.text('Jack is running'), findsNothing);
+      expect(find.text('VPS process is running'), findsNothing);
+      expect(find.text('Preview market'), findsNothing);
+      expect(find.textContaining('Last completed cycle:'), findsNothing);
+
+      health = 'running';
+      await tester.tap(find.text('Retry connection'));
+      await tester.pumpAndSettle();
+      expect(find.text('Stale data'), findsNothing);
+      expect(find.text('Jack is running'), findsOneWidget);
+      expect(find.text('Waiting for an eligible entry'), findsOneWidget);
+      health = 'replaced';
+      await tester.pump(const Duration(seconds: 60));
+      await tester.pumpAndSettle();
+      expect(find.text('Assignment replaced'), findsOneWidget);
+      expect(find.text('Stale data'), findsNothing);
+      expect(find.text('VPS process is running'), findsNothing);
+      expect(find.textContaining('Last completed cycle:'), findsNothing);
+      expect(find.text('Waiting for an eligible entry'), findsNothing);
+      expect(actions, everyElement('open'));
+      expect(actions.length, greaterThanOrEqualTo(5));
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -4720,6 +4997,109 @@ void main() {
     },
   );
   testWidgets(
+    'a visible inactive workspace refreshes its cursor through the status reader',
+    (tester) async {
+      final actions = <String>[];
+      var checks = 0;
+      var close = '16:35 UTC';
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'message': 'Last processed close: $close',
+        'execution': {'mode': 'local', 'enabled': true, 'running': true},
+        'host_connection': {'target': 'local'},
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              return view();
+            },
+            readWorkspaceStatus: () async {
+              checks++;
+              return view();
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:35 UTC'), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      close = '16:40 UTC';
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+      expect(checks, 1);
+      expect(actions, ['open']);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 30));
+      expect(checks, 1);
+      await tester.pumpWidget(const SizedBox());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    },
+  );
+  for (final startsDisconnected in [false, true]) {
+    testWidgets(
+      'a saved VPS workspace retries a disconnected status (cold: $startsDisconnected)',
+      (tester) async {
+        final actions = <String>[];
+        var statusReads = 0;
+        var health = startsDisconnected ? 'unavailable' : 'running';
+        Map<String, dynamic> view() => {
+          ...presentation(),
+          'message': 'Last processed close: 16:40 UTC',
+          'execution': {'mode': 'vps', 'running': health == 'running'},
+          'host_connection': {'target': 'vps', 'health': health, 'saved': true},
+        };
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PluginWorkspaceScreen(
+              capabilities: const ['workspace.schedule'],
+              runWorkspaceAction: (action, _) async {
+                actions.add(action);
+                return view();
+              },
+              readWorkspaceStatus: () async {
+                statusReads++;
+                return view();
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (!startsDisconnected) {
+          expect(find.text('Stale data'), findsNothing);
+          health = 'unavailable';
+          await tester.pump(const Duration(minutes: 1));
+          await tester.pumpAndSettle();
+          expect(statusReads, greaterThanOrEqualTo(1));
+        }
+        expect(find.text('Stale data'), findsOneWidget);
+        final beforeRecovery = statusReads;
+        health = 'running';
+        await tester.pump(const Duration(minutes: 1));
+        await tester.pumpAndSettle();
+        expect(statusReads, greaterThan(beforeRecovery));
+        expect(find.text('Stale data'), findsNothing);
+        expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+        expect(actions, ['open']);
+
+        health = 'replaced';
+        await tester.pump(const Duration(minutes: 1));
+        await tester.pumpAndSettle();
+        final afterReplacement = statusReads;
+        expect(find.text('Assignment replaced'), findsOneWidget);
+        await tester.pump(const Duration(minutes: 2));
+        expect(statusReads, afterReplacement);
+        expect(actions, ['open']);
+      },
+    );
+  }
+  testWidgets(
     'explicit package results and failures survive polling and app resume until reopening',
     (tester) async {
       for (final (running, fails) in [
@@ -5332,6 +5712,157 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+  for (final hasGrant in [false, true]) {
+    testWidgets(
+      'public preview asks for reads only (existing grant: $hasGrant)',
+      (tester) async {
+        const readAccess = {
+          'version': 2,
+          'network': [
+            {
+              'origin': 'https://market.example',
+              'methods': ['GET'],
+            },
+          ],
+        };
+        const accountAccess = {
+          'version': 2,
+          'network': [
+            {
+              'origin': 'https://market.example',
+              'methods': ['GET', 'POST'],
+              'credential': 'account',
+            },
+          ],
+          'credentials': {
+            'account': [
+              {'id': 'token', 'label': 'Account token'},
+            ],
+          },
+        };
+        const credentials = {
+          'account': {'token': 'stored-reference'},
+        };
+        final expiry =
+            DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch;
+        final previousScope = {
+          'version': 2,
+          'description': 'Existing account access',
+          'access': accountAccess,
+        };
+        var grants = 0;
+        final drafts = <String>[];
+        Map<String, dynamic>? execution =
+            hasGrant
+                ? {
+                  'active': true,
+                  'enabled': true,
+                  'running': false,
+                  'revision': 3,
+                  'scope': previousScope,
+                  'access': accountAccess,
+                  'credentials': credentials,
+                  'expires_at_ms': expiry,
+                }
+                : null;
+        Map<String, dynamic> view() => {
+          ...presentation(),
+          'access': accountAccess,
+          'fields': [
+            {'id': 'symbol', 'label': 'Symbol', 'type': 'text', 'value': 'BTC'},
+          ],
+          'actions': [
+            {
+              'id': 'preview',
+              'label': 'Preview market',
+              'public_access': readAccess,
+            },
+          ],
+          if (execution != null) 'execution': execution,
+        };
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PluginWorkspaceScreen(
+              listSecrets:
+                  () async =>
+                      throw StateError('Preview must not open the vault'),
+              configureExecution: ({
+                required enabled,
+                required expiresAtMs,
+                expectedRevision,
+                revoke = false,
+                approvedScope,
+                credentialBindings,
+                settings = const {},
+              }) async {
+                grants++;
+                expect(enabled, isTrue);
+                expect(expectedRevision, hasGrant ? 3 : null);
+                expect(expiresAtMs, hasGrant ? expiry : null);
+                expect(credentialBindings, hasGrant ? isNull : isEmpty);
+                expect(
+                  approvedScope!['access'],
+                  hasGrant
+                      ? {
+                        ...accountAccess,
+                        'network': [
+                          ...accountAccess['network'] as List,
+                          ...readAccess['network'] as List,
+                        ],
+                      }
+                      : readAccess,
+                );
+                execution = {
+                  'active': true,
+                  'enabled': true,
+                  'running': false,
+                  'scope': approvedScope,
+                  'access': approvedScope['access'],
+                  'credentials': hasGrant ? credentials : const {},
+                };
+                return view();
+              },
+              runWorkspaceAction: (action, settings) async {
+                if (action == 'preview') {
+                  drafts.add(settings['symbol'] as String);
+                }
+                return view();
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final preview = find.text('Preview market');
+        await tester.enterText(
+          find.byKey(const ValueKey('plugin-field-symbol')),
+          'ETH',
+        );
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+        expect(find.text('https://market.example\nGET'), findsOneWidget);
+        expect(find.text('Account token'), findsNothing);
+        expect(drafts, isEmpty);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(grants, 0);
+        expect(drafts, isEmpty);
+
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Allow'));
+        await tester.pumpAndSettle();
+        expect(grants, 1);
+        expect(drafts, ['ETH']);
+
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+        expect(find.text('Allow'), findsNothing);
+        expect(grants, 1);
+        expect(drafts, hasLength(2));
+      },
+    );
+  }
+
   testWidgets(
     'choice source requests only its declared access and cancellation never loads choices',
     (tester) async {

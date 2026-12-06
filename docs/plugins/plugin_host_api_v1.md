@@ -139,9 +139,11 @@ VPS selected and a new Start available without root reconnection.
 With execution controls 5, a `status` request may include its saved `handoff_id`
 and the expected package digest to recover a lost setup reply. The runner
 confirms the current binding only when owner, executor, plugin, package digest
-and handoff all match. The client saves that transport binding under the
-existing authority lease and resumes the existing acknowledgement path. An
-unmatched handoff receives only the requested binding and no workspace view.
+and handoff all match. The client saves a recovered transport binding under
+the existing authority lease. That same status response supplies the view.
+An unmatched handoff receives only the requested binding and no workspace
+view. An older runtime that cannot check a saved handoff cannot qualify its
+status as current.
 Only an authorized Start uses `setup`; observation never replaces a runner.
 
 Full revocation remains reachable when first workspace open fails, including
@@ -150,8 +152,9 @@ local revocation before contacting the remote executor, including a retained
 remote grant from a replaced package. Enabling execution still requires the
 current package binding. If remote stop is not acknowledged, the UI reports
 that uncertainty; local revocation cannot prove that an unreachable executor
-stopped. A later recovered handoff carries the revoked permission and retained
-opaque state without renewing execution.
+stopped. Later status reads retain the revoked local permission and show when
+the remote stop is still unconfirmed. The owner can retry through Revoke plugin
+permissions.
 
 Execution controls 6 let Revoke identify the saved `handoff_id`. A freshly
 installed runtime with an empty data directory, or a registered runner without
@@ -313,7 +316,7 @@ All requests have `kind`, a correlation `id` matching
 | --- | --- | --- | --- |
 | `api.describe` | none | none | `catalog`: operation descriptors |
 | `runtime.yield` | `workspace.continue` | none | correlation only; begins a fresh bounded invocation |
-| `http.request` | `network.http` and `credentials.use` when protected | `url`, `method`, optional string `body`, string-map `headers`, `credential`, `auth`, `max_response_bytes`, `response_json_paths` | `outcome`, HTTP `status`, bounded `headers`, raw `body` or selected `json`, or safe `error` |
+| `http.request` | `network.http` and `credentials.use` when protected | `url`, `method`, optional string `body`, string-map `headers`, `credential`, `auth`, `max_response_bytes`, `response_json_paths`, `background` | `outcome`, HTTP `status`, bounded `headers`, raw `body` or selected `json`, or safe `error` |
 | `runtime.wait` | `workspace.continue` | integer `milliseconds` from 0 to 60000 | correlation only after a bounded delay |
 | `storage.read` | `state.plugin.read_write` | `key` | string or null `value`, or size `error` |
 | `storage.write` | `state.plugin.read_write` | `key`, string `value` | `written` |
@@ -322,10 +325,26 @@ All requests have `kind`, a correlation `id` matching
 An invocation receives `api_version: 2`, `action`, opaque `state`, transient
 `context`, owner-submitted `settings`, `observed_at_ms`, current `execution`
 (`enabled`, `running`, `scope`), and the previous request's `result` when continuing.
-It returns `state`, `context`, `view`, and zero or one `requests`. The host
+The Capsule process and the serving headless runner also supply
+`execution.runner_generation` to the workspace they own. This opaque
+identifier is stable for the process across requests and reconnects.
+A replacement process supplies a new identifier.
+Its absence means the generation is unknown. The generation identifies the
+executor and confers no permission to dispatch. The host sets
+`execution.preparing_start` during owner-authorized Start preparation.
+
+The package returns `state`, `context`, `view`, and zero or one `requests`. The host
 adds the request's `id` to the result and invokes its exact continuation.
 For packages declaring opaque storage, non-null state is persisted before dispatch. Without that capability state is transient and may be null; no workspace file is read or written. A private strategy may have internal
 semantic commands, but they never cross this public request boundary.
+
+A scheduled action can set `background: true` on a public GET with
+no body, headers, or credentials. The host checks the current grant and
+returns `outcome: pending` while the transport runs. A later cycle polls
+by submitting the same request parameters with a new correlation ID. It
+receives the bounded response once. A workspace has one in-flight read
+of this kind. Grant, package or executor replacement discards its result.
+Package state is written only on the normal serial continuation path.
 
 Example package output:
 
@@ -379,9 +398,18 @@ A `workspace.authorize` presentation action reuses active matching access before
 running the package's ordinary connection action. Absent or broader access opens
 the existing owner permission form; **Plugin permissions** remains the explicit
 way to change an existing connection or its terms. Reusing Connect neither
-issues another grant nor restarts a schedule. Package actions cannot carry
-independent `access`. Connecting after Stop/revocation does not inherit the ended
-schedule; an explicit permissions edit may retain an already running workflow.
+issues another grant nor restarts a schedule. Connecting after Stop/revocation
+does not inherit the ended schedule; an explicit permissions edit may retain
+an already running workflow.
+
+An ordinary, locally owned action can declare `public_access` using the common
+permission descriptor with unauthenticated HTTPS GET entries. The host reuses
+matching access or requests the missing reads through the existing owner form,
+without opening the vault. Approval uses the existing grant and preserves the
+scope, credential bindings and expiry of an active grant. Cancellation leaves
+the action undispatched. This descriptor cannot authorize writes, inference,
+protected credentials, or a VPS action. Hosts that do not recognize the optional
+descriptor still render the ordinary action using previously granted access.
 Start uses `schedule: {version: 2, action,
 interval_seconds, description, access}`. By default Start preserves the
 absolute expiry and secret connections of an active matching grant. While
@@ -399,7 +427,10 @@ then saves the workspace before enabling the new grant under the existing
 leases. Failed preparation retains the previous plan. A queued wake for an old
 grant revision cannot start after replacement.
 Local Start schedules its first wake immediately. The
-configured interval separates subsequent completed cycles. Reopening a workspace
+configured interval separates subsequent completed cycles by default.
+Workflows may set `cadence: "fixed"` in the schedule to measure from the start
+of the previous cycle and skip elapsed intervals if it runs long. Cycles do
+not overlap. Reopening a workspace
 or restoring an existing scheduler retains the interval and does not add an
 extra immediate action. Merely connecting credentials without a schedule runs
 no cycle. Every wake uses the same package/grant-checked executor; service
@@ -411,14 +442,17 @@ observation refreshes. This is an in-memory presentation only: grant changes,
 package replacement and process shutdown invalidate it. Completion is not a
 claim that a provider accepted an effect; the package's result retains that
 distinction. No service history or effect journal is persisted by this projection.
-For a current assignment, remote `status` presents the package's latest atomic opaque checkpoint without
+Opening or refreshing an assigned VPS workspace sends `status` only. For a
+current assignment it presents the package's latest atomic opaque checkpoint without
 waiting for a workflow's state lease. It invokes `open` once with the current
 owner/package checks and grant metadata, but saves no returned state, dispatches
 no capability requests and does not arm scheduling. The package owns the view
 and observation age; this is not a fresh service reconciliation. An exact
 adoption replay uses only the authority lease, so recovering its lost
-acknowledgement cannot delay reopening behind a cycle. It never repeats Start,
-restores older state or renews access; source Stop/revocation still propagates.
+acknowledgement cannot delay custody operations behind a cycle. It never
+repeats Start, restores older state or renews access. Explicit Revoke and
+effectful actions still carry retained local revocation through the existing
+authority path.
 New adoption and effectful actions retain the serialized state/custody path.
 The owner may choose a deadline or authorize until revocation. `workspace.stop`
 fully revokes host dispatch. A package may expose an ordinary partial-Stop
@@ -519,8 +553,9 @@ workspace uses normal package removal with explicit saved-data deletion and
 reinstall. Incompatible state is rejected before
 persistence. Existing local files are not deleted by this source change. Future migration of real owner
 sessions must explicitly define which unresolved identities require retention
-before replacing their execution path. New protocol-2 sessions retain their
-own pending intent across ordinary restart.
+before replacing their execution path. Protocol-2 sessions retain their
+unresolved dispatch identities across process restarts. A package defines
+whether an identity may still be used for management or only for lookup.
 
 The same HTTP/authentication and inference primitives support Moltbook's
 package-owned workflow; its old host controller is removed. Current release
@@ -546,7 +581,8 @@ Its historical package may still be removed from the installed inventory.
   pending observations. Explicit package results and failures remain visible as
   the last action across timer ticks and app resume. Refresh status, reopening
   and Start resume workflow observation. Edits survive status refresh, and
-  failed observations mark the view unavailable.
+  failed observations label the saved workspace as stale. Cached status
+  messages are hidden until an observation succeeds.
   Current execution location and the existing device/VPS controls appear before
   Start. The Start label and its existing permission form name the intended
   destination. A selected VPS is the next Start target, not evidence that

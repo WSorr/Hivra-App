@@ -637,9 +637,10 @@ failures remain source-test evidence. Artifact-bound results belong to
 An explicit Jack Start ends the previous assignment and applies the selected
 settings without waiting for its exchange orders or positions to complete.
 Earlier orders remain at the exchange for the owner to manage outside Hivra.
-Ordinary restart and Stop new entries still recover/manage the current
-assignment; a fresh Start must not reactivate its earlier active or parked plan.
-The accepted product boundary belongs to the [trading brief](plugins/trading-plugin-mvp.md).
+In the qualified 0.2.7 package, ordinary restart and Stop new entries recovered
+the current assignment. A fresh Start left earlier active and parked plans with
+the owner. The current restart boundary belongs to the
+[trading brief](plugins/trading-plugin-mvp.md).
 
 Jack 0.2.7 resets current-run strategy state through the existing
 package Start action and retains the connected account, dispatch-identity map
