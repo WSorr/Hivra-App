@@ -17,8 +17,9 @@ fi
 
 ARM_TARGET="aarch64-apple-darwin"
 INTEL_TARGET="x86_64-apple-darwin"
-ARM_LIB="${PROJECT_ROOT}/target/${ARM_TARGET}/${LIB_SUBDIR}/libhivra_ffi.dylib"
-INTEL_LIB="${PROJECT_ROOT}/target/${INTEL_TARGET}/${LIB_SUBDIR}/libhivra_ffi.dylib"
+TARGET_ROOT="${CARGO_TARGET_DIR:-${PROJECT_ROOT}/target}"
+ARM_LIB="${TARGET_ROOT}/${ARM_TARGET}/${LIB_SUBDIR}/libhivra_ffi.dylib"
+INTEL_LIB="${TARGET_ROOT}/${INTEL_TARGET}/${LIB_SUBDIR}/libhivra_ffi.dylib"
 
 echo "=== Building universal Hivra FFI ==="
 echo "PROJECT_ROOT: ${PROJECT_ROOT}"
