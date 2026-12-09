@@ -145,6 +145,7 @@ void main() {
             Platform.environment['HIVRA_JACK_UPGRADE_FROM'] ?? '0.2.7';
         final newVersion =
             Platform.environment['HIVRA_JACK_UPGRADE_TO'] ?? '0.2.9';
+        final product = newVersion.startsWith('0.3.');
         final plugin =
             fixtures == null
                 ? 'hivra.contract.upgrade-fixture.v1'
@@ -603,7 +604,11 @@ void main() {
           expect(fields['symbol'], 'THETA-USDT');
           expect(fields['entry_margin'], 1.0);
           if (hybrid) {
-            expect(fields['entry_mode'], 'Hybrid (1 + 2 limits)');
+            if (product) {
+              expect(fields, isNot(contains('entry_mode')));
+            } else {
+              expect(fields['entry_mode'], 'Hybrid (1 + 2 limits)');
+            }
             expect(fields['zone_timeframe'], '5m');
             expect(fields['detection_length'], 7);
           }
@@ -834,12 +839,10 @@ void main() {
       final expected = {
         'symbol': 'THETA-USDT',
         'entry_margin': '1.0',
-        if ((form['fields'] as List).any(
-          (f) => f['id'] == 'zone_timeframe',
-        )) ...{
+        if ((form['fields'] as List).any((f) => f['id'] == 'zone_timeframe'))
           'zone_timeframe': '5m',
+        if ((form['fields'] as List).any((f) => f['id'] == 'entry_mode'))
           'entry_mode': 'Hybrid (1 + 2 limits)',
-        },
       };
       for (final entry in expected.entries) {
         final field = find.byKey(ValueKey('plugin-field-${entry.key}'));
@@ -858,6 +861,17 @@ void main() {
         scrollable: find.byType(Scrollable).first,
       );
       await tester.pumpAndSettle();
+      final configuration = find.ancestor(
+        of: start,
+        matching: find.byType(Card),
+      );
+      expect(
+        find.descendant(
+          of: configuration,
+          matching: find.byKey(const ValueKey('plugin-field-symbol')),
+        ),
+        findsOneWidget,
+      );
       await tester.tap(start);
       await tester.pumpAndSettle();
       expect(find.text('Start on VPS runner.invalid'), findsOneWidget);

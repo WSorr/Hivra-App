@@ -1385,6 +1385,20 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         (_supportsExecution &&
             widget.connectVps != null &&
             view?['host_connection']?['saved'] == true);
+    final showConfiguration =
+        primaryFields.isNotEmpty || hasAdvanced || confirmedFields.isNotEmpty;
+    final startInConfiguration =
+        primaryFields.isNotEmpty &&
+                widget.configureExecution != null &&
+                startAccess is Map
+            ? actions.where((a) => a['host'] == 'workspace.start').singleOrNull
+            : null;
+    final configureFirst =
+        startInConfiguration != null && !showStop && !_observationUnavailable;
+    final statusActions =
+        actions
+            .where((action) => !identical(action, startInConfiguration))
+            .toList();
     final health = switch (connectionHealth) {
       'not_started' => 'No running assignment on this VPS',
       'setup_unconfirmed' => 'No assignment started from this Capsule',
@@ -1468,6 +1482,112 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           );
     }
 
+    Widget configuration(Map<String, dynamic> view) => panel('Configuration', [
+      if (fields.isEmpty && confirmedFields.isNotEmpty) ...[
+        Text(
+          'Last confirmed settings (read only)',
+          style: theme.textTheme.labelLarge,
+        ),
+        const SizedBox(height: 8),
+        for (final field in confirmedFields)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text('${field['label']}: ${field['value']}'),
+          ),
+        const SizedBox(height: 12),
+      ],
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final columns =
+              constraints.maxWidth >= 840
+                  ? 3
+                  : constraints.maxWidth >= 560
+                  ? 2
+                  : 1;
+          final width = (constraints.maxWidth - (columns - 1) * 16) / columns;
+          return Wrap(
+            spacing: 16,
+            children: [
+              for (final field in primaryFields)
+                SizedBox(width: width, child: _field(field)),
+              if (showNextStartDuration)
+                SizedBox(
+                  width: width,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 14),
+                    child: TextFormField(
+                      key: const ValueKey('plugin-next-start-duration'),
+                      initialValue: _nextStartHours,
+                      enabled: !_busy && !_choosing,
+                      autovalidateMode: AutovalidateMode.onUserInteraction,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: const InputDecoration(
+                        labelText: 'Next Start duration (hours)',
+                        helperText: 'Leave blank to keep the current expiry.',
+                        helperMaxLines: 2,
+                        errorMaxLines: 4,
+                        border: OutlineInputBorder(),
+                      ),
+                      validator: (value) {
+                        final hours = value?.trim() ?? '';
+                        return hours.isNotEmpty &&
+                                _permissionDurationMs(hours) == null
+                            ? _permissionDurationError
+                            : null;
+                      },
+                      onChanged: (value) => _nextStartHours = value,
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+      if (startInConfiguration != null) ...[
+        const SizedBox(height: 8),
+        actionButton(startInConfiguration, true),
+        if (_remoteSelected)
+          const Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: Text(
+              'Start applies these settings on the selected VPS. Previously accepted actions are not undone.',
+            ),
+          ),
+      ],
+      if (hasAdvanced)
+        ExpansionTile(
+          title: const Text('Advanced settings'),
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: const EdgeInsets.only(top: 8),
+          children: [
+            for (final field in fields)
+              if (field['advanced'] == true) _field(field),
+            if (_supportsExecution &&
+                widget.connectVps != null &&
+                view['host_connection']?['host'] != null)
+              TextButton(
+                onPressed:
+                    _busy || _choosing
+                        ? null
+                        : () => _connectVps(restoreAccess: true),
+                child: const Text('Restore VPS access'),
+              ),
+            if (_supportsExecution &&
+                widget.connectVps != null &&
+                view['host_connection']?['host'] != null)
+              TextButton(
+                onPressed:
+                    _busy || _choosing
+                        ? null
+                        : () => _connectVps(reinstall: true),
+                child: const Text('Update VPS runtime'),
+              ),
+          ],
+        ),
+    ], icon: Icons.tune_outlined);
+
     return Scaffold(
       appBar: AppBar(
         title: Text(view?['title']?.toString() ?? 'Plugin'),
@@ -1531,6 +1651,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       child: const Text('Recover local access'),
                     ),
                   if (view != null) ...[
+                    if (configureFirst) configuration(view),
                     panel(statusTitle, [
                       if (confirmedStopped)
                         Text(
@@ -1714,14 +1835,14 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           ),
                         ),
                       ],
-                      if (actions.isNotEmpty) ...[
+                      if (statusActions.isNotEmpty) ...[
                         const SizedBox(height: 22),
                         Wrap(
                           spacing: 10,
                           runSpacing: 10,
                           children: [
-                            for (var i = 0; i < actions.length; i++)
-                              actionButton(actions[i], i == 0),
+                            for (var i = 0; i < statusActions.length; i++)
+                              actionButton(statusActions[i], i == 0),
                             if (_actionResultVisible &&
                                 !_observationUnavailable &&
                                 execution?['running'] == true &&
@@ -1736,7 +1857,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           ],
                         ),
                         if (_remoteSelected &&
-                            actions.any(
+                            statusActions.any(
                               (a) => a['host'] == 'workspace.start',
                             )) ...[
                           const SizedBox(height: 14),
@@ -1812,120 +1933,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ],
                       ],
                     ], icon: Icons.insights_outlined),
-                    if (primaryFields.isNotEmpty ||
-                        hasAdvanced ||
-                        confirmedFields.isNotEmpty)
-                      panel('Configuration', [
-                        if (fields.isEmpty && confirmedFields.isNotEmpty) ...[
-                          Text(
-                            'Last confirmed settings (read only)',
-                            style: theme.textTheme.labelLarge,
-                          ),
-                          const SizedBox(height: 8),
-                          for (final field in confirmedFields)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 4),
-                              child: Text(
-                                '${field['label']}: ${field['value']}',
-                              ),
-                            ),
-                          const SizedBox(height: 12),
-                        ],
-                        LayoutBuilder(
-                          builder: (context, constraints) {
-                            final columns =
-                                constraints.maxWidth >= 840
-                                    ? 3
-                                    : constraints.maxWidth >= 560
-                                    ? 2
-                                    : 1;
-                            final width =
-                                (constraints.maxWidth - (columns - 1) * 16) /
-                                columns;
-                            return Wrap(
-                              spacing: 16,
-                              children: [
-                                for (final field in primaryFields)
-                                  SizedBox(width: width, child: _field(field)),
-                                if (showNextStartDuration)
-                                  SizedBox(
-                                    width: width,
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(
-                                        bottom: 14,
-                                      ),
-                                      child: TextFormField(
-                                        key: const ValueKey(
-                                          'plugin-next-start-duration',
-                                        ),
-                                        initialValue: _nextStartHours,
-                                        enabled: !_busy && !_choosing,
-                                        autovalidateMode:
-                                            AutovalidateMode.onUserInteraction,
-                                        keyboardType:
-                                            const TextInputType.numberWithOptions(
-                                              decimal: true,
-                                            ),
-                                        decoration: const InputDecoration(
-                                          labelText:
-                                              'Next Start duration (hours)',
-                                          helperText:
-                                              'Leave blank to keep the current expiry.',
-                                          helperMaxLines: 2,
-                                          errorMaxLines: 4,
-                                          border: OutlineInputBorder(),
-                                        ),
-                                        validator: (value) {
-                                          final hours = value?.trim() ?? '';
-                                          return hours.isNotEmpty &&
-                                                  _permissionDurationMs(
-                                                        hours,
-                                                      ) ==
-                                                      null
-                                              ? _permissionDurationError
-                                              : null;
-                                        },
-                                        onChanged:
-                                            (value) => _nextStartHours = value,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            );
-                          },
-                        ),
-                        if (hasAdvanced)
-                          ExpansionTile(
-                            title: const Text('Advanced settings'),
-                            tilePadding: EdgeInsets.zero,
-                            childrenPadding: const EdgeInsets.only(top: 8),
-                            children: [
-                              for (final field in fields)
-                                if (field['advanced'] == true) _field(field),
-                              if (_supportsExecution &&
-                                  widget.connectVps != null &&
-                                  view['host_connection']?['host'] != null)
-                                TextButton(
-                                  onPressed:
-                                      _busy || _choosing
-                                          ? null
-                                          : () =>
-                                              _connectVps(restoreAccess: true),
-                                  child: const Text('Restore VPS access'),
-                                ),
-                              if (_supportsExecution &&
-                                  widget.connectVps != null &&
-                                  view['host_connection']?['host'] != null)
-                                TextButton(
-                                  onPressed:
-                                      _busy || _choosing
-                                          ? null
-                                          : () => _connectVps(reinstall: true),
-                                  child: const Text('Update VPS runtime'),
-                                ),
-                            ],
-                          ),
-                      ], icon: Icons.tune_outlined),
+                    if (showConfiguration && !configureFirst)
+                      configuration(view),
                     if (view['access'] is Map &&
                         widget.configureExecution != null)
                       panel('Access and execution', [
