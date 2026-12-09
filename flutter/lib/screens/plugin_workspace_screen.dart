@@ -73,6 +73,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   Map<String, dynamic>? _view;
   String? _error;
   bool _busy = false;
+  bool _stopping = false;
   bool _refreshingStatus = false;
   bool _edited = false;
   bool _observationUnavailable = false;
@@ -300,33 +301,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         view = await widget.runWorkspaceAction(action, settings);
       }
       if (!canPresent()) return;
-      final preserveEdits = !submitSettings && _edited;
-      final ids = <String>{};
-      for (final raw in view['fields'] as List) {
-        final field = raw as Map;
-        final id = field['id'] as String;
-        ids.add(id);
-        final controller = _fields.putIfAbsent(
-          id,
-          () => TextEditingController(),
-        );
-        final previous = (_view?['fields'] as List? ?? const []).where(
-          (raw) => (raw as Map)['id'] == id,
-        );
-        if (!preserveEdits ||
-            previous.isEmpty ||
-            previous.single['type'] != field['type']) {
-          final text = field['value'].toString();
-          if (controller.text != text) controller.text = text;
-        }
-      }
-      for (final id in _fields.keys.where((id) => !ids.contains(id)).toList()) {
-        _fields.remove(id)!.dispose();
-      }
       setState(() {
-        _view = view;
-        _edited = preserveEdits;
-        if (!preserveEdits) _nextStartHours = '';
+        _presentFields(view, keepDraft: !submitSettings);
         _observationUnavailable = _isSavedView(view);
         if (background) _error = null;
       });
@@ -359,6 +335,31 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     }
   }
 
+  void _presentFields(Map<String, dynamic> view, {required bool keepDraft}) {
+    final previous = {
+      for (final f in _view?['fields'] as List? ?? const []) f['id']: f['type'],
+    };
+    final ids = <String>{};
+    var keptDraft = false;
+    for (final field in view['fields'] as List) {
+      final id = field['id'] as String;
+      ids.add(id);
+      final controller = _fields.putIfAbsent(id, () => TextEditingController());
+      if (keepDraft && _edited && previous[id] == field['type']) {
+        keptDraft = true;
+      } else {
+        final value = field['value'].toString();
+        if (controller.text != value) controller.text = value;
+      }
+    }
+    for (final id in _fields.keys.where((id) => !ids.contains(id)).toList()) {
+      _fields.remove(id)!.dispose();
+    }
+    _view = view;
+    _edited = keptDraft;
+    if (!keptDraft) _nextStartHours = '';
+  }
+
   bool _isSavedView(Map view) {
     final connection = view['host_connection'];
     return const {'replaced', 'unavailable'}.contains(connection?['health']) ||
@@ -367,10 +368,12 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   }
 
   Future<void> _stopExecution({bool revoke = true}) async {
+    if (_stopping) return;
     // Both revocation intents supersede stale reads and share one host path.
     final generation = ++_presentationGeneration;
     setState(() {
       _busy = true;
+      _stopping = true;
       _actionResultVisible = false;
     });
     try {
@@ -382,7 +385,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       );
       if (mounted && generation == _presentationGeneration) {
         setState(() {
-          _view = stopped;
+          _presentFields(stopped, keepDraft: true);
           _error = null;
           _observationUnavailable = _isSavedView(stopped);
         });
@@ -395,8 +398,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         });
       }
     } finally {
-      if (mounted && generation == _presentationGeneration) {
-        setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _stopping = false;
+          if (generation == _presentationGeneration) _busy = false;
+        });
       }
     }
   }
@@ -1300,17 +1306,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         expiry is int &&
         expiry > 0 &&
         expiry <= DateTime.now().millisecondsSinceEpoch;
-    final revokeControl =
-        widget.configureExecution != null &&
-                (_observationUnavailable ||
-                    _revocationUnconfirmed ||
-                    execution?['active'] == true)
-            ? OutlinedButton(
-              onPressed: _choosing ? null : () => _stopExecution(revoke: true),
-              style: OutlinedButton.styleFrom(foregroundColor: colors.error),
-              child: const Text('Revoke plugin permissions'),
-            )
-            : null;
     final message = _busy ? 'Working…' : view?['message'] as String? ?? '';
     final messageLines = message.split('\n');
     final actions =
@@ -1326,6 +1321,52 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   host == 'workspace.stop' ||
                   (_remoteSelected && host == 'workspace.start'));
         }).toList();
+    final declaredStop =
+        actions.where((a) => a['host'] == 'workspace.stop').firstOrNull;
+    final connectionHealth = view?['host_connection']?['health'];
+    final assignmentReplaced = connectionHealth == 'replaced';
+    final clearSaved =
+        assignmentReplaced ||
+        connectionHealth == 'not_started' && _assignedToVps;
+    final confirmedStopped =
+        _supportsExecution &&
+        !_observationUnavailable &&
+        !_revocationUnconfirmed &&
+        execution?['revoked'] == true &&
+        execution?['enabled'] == false &&
+        execution?['running'] == false;
+    final stopDestination = _assignedToVps ? 'on VPS' : 'on this device';
+    final showStop =
+        widget.configureExecution != null &&
+        !confirmedStopped &&
+        (declaredStop != null ||
+            _observationUnavailable ||
+            _revocationUnconfirmed ||
+            execution?['active'] == true);
+    if (widget.configureExecution != null) {
+      actions.removeWhere((action) => action['host'] == 'workspace.stop');
+    }
+    final stopControl = OutlinedButton.icon(
+      key: ValueKey(
+        declaredStop == null
+            ? 'workspace-stop-automation'
+            : 'plugin-action-${declaredStop['id']}',
+      ),
+      onPressed: _choosing || _stopping ? null : _stopExecution,
+      icon: const Icon(Icons.stop_circle_outlined),
+      label: Text(
+        clearSaved
+            ? 'Clear saved assignment'
+            : _stopping
+            ? 'Stopping automation…'
+            : _revocationUnconfirmed
+            ? 'Retry Stop on VPS'
+            : view == null
+            ? 'Stop automation'
+            : 'Stop automation $stopDestination',
+      ),
+      style: OutlinedButton.styleFrom(foregroundColor: colors.error),
+    );
     final startAccess = view?['schedule']?['access'];
     final showNextStartDuration =
         _remoteSelected &&
@@ -1334,23 +1375,21 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         startAccess is Map &&
         actions.any((action) => action['host'] == 'workspace.start') &&
         _hasAccess(startAccess.cast<String, dynamic>());
-    final showRevokeControl =
-        !_observationUnavailable &&
-        revokeControl != null &&
-        !actions.any((a) => a['host'] == 'workspace.stop');
     final fields = (view?['fields'] as List? ?? const []).cast<Map>();
+    final confirmedFields =
+        (view?['host_connection']?['confirmed_fields'] as List? ?? const [])
+            .cast<Map>();
     final primaryFields = fields.where((f) => f['advanced'] != true).toList();
     final hasAdvanced =
         fields.any((f) => f['advanced'] == true) ||
         (_supportsExecution &&
             widget.connectVps != null &&
             view?['host_connection']?['saved'] == true);
-    final connectionHealth = view?['host_connection']?['health'];
-    final assignmentReplaced = connectionHealth == 'replaced';
     final health = switch (connectionHealth) {
       'not_started' => 'No running assignment on this VPS',
       'setup_unconfirmed' => 'No assignment started from this Capsule',
-      'running' => 'VPS process is running',
+      'running' =>
+        confirmedStopped ? 'VPS connected' : 'VPS process is running',
       'detached' => 'Execution authority ended',
       'unavailable' => 'Previous assignment unavailable',
       _ => 'Checking connection',
@@ -1463,8 +1502,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         style: TextStyle(color: colors.error),
                       ),
                     ),
-                  if (_observationUnavailable && revokeControl != null)
-                    revokeControl,
+                  if (view == null && showStop) stopControl,
                   if ((view == null || _observationUnavailable) && !_busy)
                     OutlinedButton(
                       onPressed: _choosing ? null : () => _run('open'),
@@ -1494,6 +1532,20 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ),
                   if (view != null) ...[
                     panel(statusTitle, [
+                      if (confirmedStopped)
+                        Text(
+                          'Automation stopped $stopDestination',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                      if (showStop) stopControl,
+                      if (confirmedStopped || showStop && !clearSaved) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          'Stop revokes automation permission. It does not cancel existing orders or close positions.',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 12),
+                      ],
                       if (_observationUnavailable) ...[
                         Text(
                           assignmentReplaced
@@ -1505,7 +1557,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ),
                         Text(switch (connectionHealth) {
                           'not_started' =>
-                            'Use Revoke plugin permissions to clear the saved assignment.',
+                            'No assignment is running here. You can clear the saved assignment.',
                           'replaced' =>
                             'This Capsule’s saved assignment is no longer current on the VPS. '
                                 'Open the current assignment on the device that started it to see its status and last cycle.',
@@ -1523,7 +1575,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           padding: EdgeInsets.only(bottom: 12),
                           child: Text(
                             'Permissions revoked on this device. The VPS has '
-                            'not confirmed the stop. Use Revoke plugin permissions to retry.',
+                            'not confirmed the stop. Retry Stop on VPS.',
                           ),
                         ),
                       if (_edited) ...[
@@ -1760,8 +1812,25 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ],
                       ],
                     ], icon: Icons.insights_outlined),
-                    if (primaryFields.isNotEmpty || hasAdvanced)
+                    if (primaryFields.isNotEmpty ||
+                        hasAdvanced ||
+                        confirmedFields.isNotEmpty)
                       panel('Configuration', [
+                        if (fields.isEmpty && confirmedFields.isNotEmpty) ...[
+                          Text(
+                            'Last confirmed settings (read only)',
+                            style: theme.textTheme.labelLarge,
+                          ),
+                          const SizedBox(height: 8),
+                          for (final field in confirmedFields)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Text(
+                                '${field['label']}: ${field['value']}',
+                              ),
+                            ),
+                          const SizedBox(height: 12),
+                        ],
                         LayoutBuilder(
                           builder: (context, constraints) {
                             final columns =
@@ -1857,9 +1926,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             ],
                           ),
                       ], icon: Icons.tune_outlined),
-                    if ((view['access'] is Map &&
-                            widget.configureExecution != null) ||
-                        showRevokeControl)
+                    if (view['access'] is Map &&
+                        widget.configureExecution != null)
                       panel('Access and execution', [
                         Wrap(
                           spacing: 10,
@@ -1891,7 +1959,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                         },
                                 child: const Text('Plugin permissions'),
                               ),
-                            if (showRevokeControl) revokeControl,
                           ],
                         ),
                       ], icon: Icons.shield_outlined),

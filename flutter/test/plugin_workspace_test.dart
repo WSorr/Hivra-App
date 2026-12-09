@@ -379,6 +379,7 @@ void main() {
         var reachable = false;
         var oldRunnerReachable = false;
         var wrongHandoff = false;
+        var manualCustody = false;
         const completedAt = 1795968000000;
         final remote = PluginWorkspaceRemoteService(
           files: f.files,
@@ -489,6 +490,28 @@ void main() {
                         scheduleTimers: false,
                       ),
                     ).dispatch(body);
+            if (manualCustody && operation == 'status') {
+              return jsonEncode({
+                'ok': true,
+                'result': {
+                  ...result,
+                  'view': {
+                    ...result['view'] as Map,
+                    'fields': [],
+                    'actions': [
+                      {'id': 'manual', 'label': 'Check manual close'},
+                    ],
+                    'execution': {
+                      ...result['view']['execution'] as Map,
+                      'active': false,
+                      'enabled': false,
+                      'running': false,
+                      'revoked': true,
+                    },
+                  },
+                },
+              });
+            }
             return jsonEncode({'ok': true, 'result': result});
           },
         );
@@ -703,6 +726,33 @@ void main() {
         expect(await readState(workspaceFile), workspace);
         expect(runnerGrant!['handoff_id'], firstHandoff);
         expect(runnerGrant!['settings'], newSettings);
+        manualCustody = true;
+        calls.clear();
+        final locked = await module().runWorkspaceAction(
+          record: updated,
+          action: 'open',
+        );
+        expect(calls, ['status']);
+        expect(locked['fields'], isEmpty);
+        expect((locked['actions'] as List).single['id'], 'manual');
+        final confirmed = locked['host_connection']['confirmed_fields'] as List;
+        for (final field in confirmed) {
+          expect(
+            (field as Map).keys,
+            unorderedEquals(['id', 'label', 'value']),
+          );
+        }
+        expect({
+          for (final field in confirmed) field['id']: field['value'],
+        }, newSettings);
+        if (fixtures != null && hybrid) {
+          expect(
+            confirmed.singleWhere((f) => f['id'] == 'entry_margin')['label'],
+            'Entry margin (USDT)',
+          );
+        }
+        expect(await readState(workspaceFile), workspace);
+        manualCustody = false;
         dropSetupReply = false;
         newSettings = {...newSettings, 'symbol': 'BTC-USDT'};
         calls.clear();
@@ -1497,7 +1547,7 @@ void main() {
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
       expect(returns, 0);
-      await tester.tap(find.text('Revoke plugin permissions'));
+      await tester.tap(find.text('Stop automation on VPS'));
       await tester.pumpAndSettle();
       expect(find.text('Saved workspace'), findsOneWidget);
       expect(find.text('Retry connection'), findsOneWidget);
@@ -1509,6 +1559,115 @@ void main() {
     },
   );
 
+  testWidgets(
+    'full Stop and a package pause stay distinct; a reopened manual assignment is read only',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(750, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final stopReply = Completer<Map<String, dynamic>>();
+      final actions = <String>[];
+      var revocations = 0;
+      var stopped = false;
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'fields': [
+          if (!stopped)
+            {
+              'id': 'symbol',
+              'label': 'Draft instrument',
+              'type': 'text',
+              'value': 'THETA-USDT',
+            },
+        ],
+        'actions': [
+          if (!stopped)
+            {'id': 'stop', 'label': 'Stop new entries', 'settings': false}
+          else
+            {'id': 'manual', 'label': 'Check manual close', 'settings': false},
+        ],
+        'host_connection': {
+          'target': 'vps',
+          'health': 'running',
+          'saved': true,
+          if (stopped)
+            'confirmed_fields': [
+              {'label': 'Instrument', 'value': 'THETA-USDT'},
+              {'label': 'Zone timeframe', 'value': '5m'},
+              {'label': 'Entry mode', 'value': 'Hybrid (1 + 2 limits)'},
+              {'label': 'Entry margin (USDT)', 'value': 1.0},
+            ],
+        },
+        'execution': {
+          'mode': 'vps',
+          'active': !stopped,
+          'enabled': !stopped,
+          'running': !stopped,
+          'revoked': stopped,
+        },
+      };
+      Widget app() => MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          runWorkspaceAction: (action, settings) async {
+            actions.add(action);
+            return view();
+          },
+          configureExecution: ({
+            required enabled,
+            required expiresAtMs,
+            expectedRevision,
+            revoke = false,
+            approvedScope,
+            credentialBindings,
+            settings = const {},
+          }) async {
+            expect(enabled, isFalse);
+            expect(revoke, isTrue);
+            expect(settings, isEmpty);
+            revocations++;
+            return stopReply.future;
+          },
+        ),
+      );
+      await tester.pumpWidget(app());
+      await tester.pumpAndSettle();
+      expect(find.text('Stop new entries'), findsOneWidget);
+      final stop = find.text('Stop automation on VPS');
+      expect(stop.hitTestable(), findsOneWidget);
+      final input = find.byKey(const ValueKey('plugin-field-symbol'));
+      await tester.ensureVisible(input);
+      await tester.enterText(input, 'ENA-USDT');
+      await tester.ensureVisible(stop);
+      await tester.tap(stop);
+      await tester.tap(stop);
+      stopped = true;
+      stopReply.complete(view());
+      await tester.pumpAndSettle();
+      for (var pass = 0; pass < 2; pass++) {
+        expect(find.text('Automation stopped on VPS'), findsOneWidget);
+        expect(find.textContaining('Changes not applied'), findsNothing);
+        expect(find.text('Stop automation on VPS'), findsNothing);
+        expect(find.text('VPS process is running'), findsNothing);
+        expect(find.text('Check manual close'), findsOneWidget);
+        for (final text in [
+          'Instrument: THETA-USDT',
+          'Zone timeframe: 5m',
+          'Entry mode: Hybrid (1 + 2 limits)',
+          'Entry margin (USDT): 1.0',
+        ]) {
+          expect(find.text(text), findsOneWidget);
+        }
+        expect(find.byType(TextField), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+        if (pass == 0) {
+          await tester.pumpWidget(app());
+          await tester.pumpAndSettle();
+        }
+      }
+      expect(actions, ['open', 'open']);
+      expect(revocations, 1);
+    },
+  );
   testWidgets(
     'failed first open keeps one revocation control and recovery reachable',
     (tester) async {
@@ -1548,7 +1707,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final revoke = find.text('Revoke plugin permissions');
+      final revoke = find.text('Stop automation');
       expect(revoke, findsOneWidget);
       await tester.tap(revoke);
       await tester.pumpAndSettle();

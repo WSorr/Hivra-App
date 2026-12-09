@@ -333,6 +333,44 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     };
   }
 
+  Future<List<Map<String, dynamic>>> _confirmedFields(
+    WasmPluginRecord record,
+    Map settings,
+  ) async {
+    // Only the owner's Start supplies values. The package may supply captions
+    // without enabling its editing controls or inheriting execution access.
+    final labels = <String, String>{};
+    try {
+      final local = await super.runWorkspaceAction(
+        record: record,
+        action: 'open',
+        readOnly: true,
+      );
+      for (final field in local['fields'] as List) {
+        labels[field['id'] as String] = field['label'] as String;
+      }
+    } on Exception {
+      // The confirmed assignment remains readable without a local form.
+    } on StateError {
+      // An unavailable local presentation is not an unavailable VPS.
+    }
+    final result = <Map<String, dynamic>>[];
+    for (final id in {...labels.keys, ...settings.keys}) {
+      if (!settings.containsKey(id)) continue;
+      final label = (labels[id] ?? id.toString().replaceAll('_', ' '))
+          .replaceFirst(RegExp(r'^Draft\s+', caseSensitive: false), '');
+      result.add({
+        'id': id,
+        'label':
+            label.isEmpty
+                ? id
+                : '${label[0].toUpperCase()}${label.substring(1)}',
+        'value': settings[id],
+      });
+    }
+    return result;
+  }
+
   @override
   Future<Map<String, dynamic>> runWorkspaceAction({
     required WasmPluginRecord record,
@@ -436,6 +474,18 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       } else {
         view = Map<String, dynamic>.from(result!['view'] as Map);
       }
+      final confirmedFields =
+          opening &&
+                  unavailable == null &&
+                  !previousPackage &&
+                  result?['runner']?['state'] == 'running' &&
+                  result?['view']?['execution'] is Map &&
+                  (view['fields'] as List?)?.isEmpty == true &&
+                  grant['scope']?['action'] != null &&
+                  grant['settings'] is Map &&
+                  (grant['settings'] as Map).isNotEmpty
+              ? await _confirmedFields(record, grant['settings'] as Map)
+              : const [];
       Map? observation;
       if (opening && (unavailable == null || previousPackage)) {
         final current = await super.readWorkspaceExecution(
@@ -523,6 +573,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           'port': connection?['port'],
           'saved': connection != null,
           'health': unavailable ?? result!['runner']['state'],
+          if (confirmedFields.isNotEmpty) 'confirmed_fields': confirmedFields,
           if (previousPackage) 'package_updated': true,
           if (revocationUnconfirmed) 'revocation_unconfirmed': true,
           'observation_error': result?['observation_error'],
