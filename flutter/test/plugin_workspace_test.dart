@@ -132,13 +132,19 @@ void main() {
     }
   }
 
-  test(
-    'Discovery updates an assigned package before owner Start',
-    () => HttpOverrides.runZoned(
+  Future<void> upgradeBeforeStart(
+    bool fromFile,
+    void Function(Map<String, dynamic>) opened,
+  ) {
+    return HttpOverrides.runZoned(
       () async {
         final f = await Fixture.create();
         addTearDown(f.close);
         final fixtures = Platform.environment['HIVRA_JACK_UPGRADE_FIXTURES'];
+        final oldVersion =
+            Platform.environment['HIVRA_JACK_UPGRADE_FROM'] ?? '0.2.7';
+        final newVersion =
+            Platform.environment['HIVRA_JACK_UPGRADE_TO'] ?? '0.2.9';
         final plugin =
             fixtures == null
                 ? 'hivra.contract.upgrade-fixture.v1'
@@ -165,11 +171,59 @@ void main() {
         final executorId = 'e' * 64;
         f.requestOnOpen = true;
         f.newSchema = true;
+        final hybrid = fixtures == null || oldVersion.contains('hybrid');
+        final oldSettings = {
+          'symbol': 'ENA-USDT',
+          'timeframes': hybrid ? '5m' : '1m',
+          if (hybrid) 'zone_timeframe': '1m',
+          if (hybrid) 'entry_mode': 'First Sweep (Market + 2 limits)',
+          'entry_margin': 2.0,
+          'stop_percent': 20.0,
+          'detection_length': 3,
+          'margin': 6.9,
+        };
+        final assignedSettings = {
+          'symbol': 'THETA-USDT',
+          if (hybrid) 'zone_timeframe': '5m' else 'timeframes': '5m',
+          if (hybrid)
+            'entry_mode': 'Hybrid (1 + 2 limits)'
+          else
+            'stop_percent': 20.0,
+          'entry_margin': 1.0,
+          'detection_length': 7,
+          'margin': 6.9,
+          if (fixtures == null) 'removed_field': 'not part of the new form',
+          if (fixtures == null) 'changed_type': 'legacy text',
+        };
         final host =
             fixtures == null
                 ? f
                     .runtime(
                       runtimeRegistry: registry,
+                      workspaceFields: [
+                        for (final entry in oldSettings.entries.where(
+                          (e) =>
+                              !{'stop_percent', 'timeframes'}.contains(e.key),
+                        ))
+                          {
+                            'id': entry.key,
+                            'label': entry.key,
+                            'type': switch (entry.value) {
+                              int() => 'integer',
+                              num() => 'number',
+                              _ => 'choice',
+                            },
+                            if (entry.value is String)
+                              'source': {'action': 'choices'},
+                            'value': entry.value,
+                          },
+                        {
+                          'id': 'changed_type',
+                          'label': 'Changed',
+                          'type': 'integer',
+                          'value': 4,
+                        },
+                      ],
                       workspaceActions: [
                         start,
                         {'id': 'run', 'label': 'Run workflow'},
@@ -186,29 +240,21 @@ void main() {
         final oldArchive = await _workspaceUpgradeArchive(
           f,
           plugin,
-          '0.2.7',
+          oldVersion,
           fixtures,
         );
         final newArchive = await _workspaceUpgradeArchive(
           f,
           plugin,
-          '0.2.9',
+          newVersion,
           fixtures,
         );
         final newDigest =
             sha256.convert(await newArchive.readAsBytes()).toString();
         final old = await registry.installPluginFromFile(oldArchive);
-        expect(old.pluginVersion, '0.2.7');
+        expect(old.pluginVersion, oldVersion);
         final directory = await f.files.capsuleDirForHex(f.owner, create: true);
-        const oldSettings = {
-          'symbol': 'ZIL-USDT',
-          'timeframes': '1m',
-          'entry_margin': 1.0,
-          'stop_percent': 20.0,
-          'detection_length': 3,
-          'margin': 6.9,
-        };
-        var newSettings = {...oldSettings, 'symbol': 'ACH-USDT'};
+        var newSettings = <String, dynamic>{...assignedSettings};
         final workspace = jsonEncode({
           'version': 2,
           'new_entries': true,
@@ -219,7 +265,7 @@ void main() {
             'frames': [],
             'complete': false,
             'account': {
-              'symbol': 'ZIL-USDT',
+              'symbol': oldSettings['symbol'],
               'endpoint': 'LIVE',
               'account_id': 'a' * 64,
               'account_label': 'Synthetic account',
@@ -282,7 +328,7 @@ void main() {
           approvedScope: oldScope,
           credentialBindings: oldReferences,
           releaseToExecutorId: executorId,
-          settings: oldSettings,
+          settings: assignedSettings,
         );
         final checkpoint = await local.releaseWorkspaceToVps(
           old,
@@ -361,6 +407,14 @@ void main() {
                   'view': {
                     'summary': 'Previous assignment settings',
                     'details': 'Previous assignment evidence',
+                    'fields': [
+                      {
+                        'id': 'symbol',
+                        'label': 'Remote draft',
+                        'type': 'text',
+                        'value': 'DOGE-USDT',
+                      },
+                    ],
                     'execution': {
                       'active': true,
                       'enabled': true,
@@ -482,7 +536,7 @@ void main() {
                 'id': 'workspace',
                 'plugin_id': plugin,
                 'display_name': 'Workspace',
-                'version': '0.2.9',
+                'version': newVersion,
                 'download_url': newArchive.uri.toString(),
                 'package_kind': 'zip',
                 'sha256_hex': newDigest,
@@ -490,14 +544,16 @@ void main() {
             ],
           }),
         );
-        final catalog = await source.fetchCatalogWithFallback(
-          localCatalogPathOverride: catalogFile.path,
-        );
-        final updated = await module().installPluginFromSource(
-          catalog.entries.single,
-        );
+        final updated =
+            fromFile
+                ? await module().installPluginFromFile(newArchive)
+                : await module().installPluginFromSource(
+                  (await source.fetchCatalogWithFallback(
+                    localCatalogPathOverride: catalogFile.path,
+                  )).entries.single,
+                );
         expect((await registry.loadPlugins()).single.id, updated.id);
-        expect(updated.pluginVersion, '0.2.9');
+        expect(updated.pluginVersion, newVersion);
         expect(updated.id, isNot(old.id));
         final reopened = module();
         final offline = await reopened.runWorkspaceAction(
@@ -515,6 +571,28 @@ void main() {
         );
         expect(view['host_connection']['health'], 'running');
         expect(view['host_connection']['package_updated'], isTrue);
+        Map<String, dynamic> draft(Map<String, dynamic> view) => {
+          for (final field in view['fields'])
+            field['id'] as String: field['value'],
+        };
+        for (final reopenedView in [offline, view]) {
+          final fields = draft(reopenedView);
+          expect(fields['symbol'], 'THETA-USDT');
+          expect(fields['entry_margin'], 1.0);
+          if (hybrid) {
+            expect(fields['entry_mode'], 'Hybrid (1 + 2 limits)');
+            expect(fields['zone_timeframe'], '5m');
+            expect(fields['detection_length'], 7);
+          }
+          if (fixtures == null) {
+            expect(fields, isNot(contains('removed_field')));
+            expect(fields['changed_type'], 4);
+            expect(f.settingsSeen.last, isEmpty);
+          }
+        }
+        // Confirm the form as presented; do not repair its values in the test.
+        newSettings = draft(view);
+        opened(view);
         expect(view['summary'], 'Previous assignment settings');
         expect(view['details'], 'Previous assignment evidence');
         expect(view['execution']['active'], isTrue);
@@ -537,6 +615,7 @@ void main() {
         );
         expect(mismatched['host_connection']['health'], 'unavailable');
         expect(mismatched['execution']['last_result'], isNull);
+        expect(draft(mismatched), draft(view));
         expect(calls, ['status']);
         calls.clear();
         oldRunnerReachable = false;
@@ -644,7 +723,7 @@ void main() {
             scheduleTimers: false,
           );
           final persisted = await runtime.readWorkspaceExecution(runnerPackage);
-          expect(runnerPackage.pluginVersion, '0.2.9');
+          expect(runnerPackage.pluginVersion, newVersion);
           expect(persisted?['settings'], newSettings);
           final stale = await WorkspaceRunner(
             root: isolatedRunner,
@@ -664,8 +743,85 @@ void main() {
       },
       createHttpClient:
           (_) => fail('Isolated upgrade must not contact service endpoints'),
-    ),
-  );
+    );
+  }
+
+  for (final route in ['Discovery', 'Add package']) {
+    testWidgets('$route updates an assigned package before owner Start', (
+      tester,
+    ) async {
+      late Map<String, dynamic> form;
+      await tester.runAsync(
+        () => upgradeBeforeStart(route == 'Add package', (view) => form = view),
+      );
+      await tester.binding.setSurfaceSize(const Size(1280, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              expect(action, 'open');
+              return form;
+            },
+            listSecrets: () async => [],
+            configureExecution:
+                ({
+                  required enabled,
+                  required expiresAtMs,
+                  expectedRevision,
+                  revoke = false,
+                  approvedScope,
+                  credentialBindings,
+                  settings = const {},
+                }) async => fail(
+                  'Opening or cancelling the confirmation must not start a runner',
+                ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final expected = {
+        'symbol': 'THETA-USDT',
+        'entry_margin': '1.0',
+        if ((form['fields'] as List).any(
+          (f) => f['id'] == 'zone_timeframe',
+        )) ...{
+          'zone_timeframe': '5m',
+          'entry_mode': 'Hybrid (1 + 2 limits)',
+        },
+      };
+      for (final entry in expected.entries) {
+        final field = find.byKey(ValueKey('plugin-field-${entry.key}'));
+        await tester.scrollUntilVisible(
+          field,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(tester.widget<TextField>(field).controller!.text, entry.value);
+      }
+      final action = (form['actions'] as List).single['id'];
+      final start = find.byKey(ValueKey('plugin-action-$action'));
+      await tester.scrollUntilVisible(
+        start,
+        -200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(start);
+      await tester.pumpAndSettle();
+      expect(find.text('Start on VPS runner.invalid'), findsOneWidget);
+      for (final entry in expected.entries) {
+        final field = (form['fields'] as List).singleWhere(
+          (f) => f['id'] == entry.key,
+        );
+        expect(find.text("${field['label']} ${entry.value}"), findsOneWidget);
+      }
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   for (final authority in ['local', 'vps', 'corrupt']) {
     test(
@@ -6551,6 +6707,7 @@ class Fixture {
     String? executionIdentity,
     WasmPluginRegistryService? runtimeRegistry,
     List<Map<String, dynamic>> workspaceActions = const [],
+    List<Map<String, dynamic>> workspaceFields = const [],
   }) => PluginWorkspaceRuntime(
     registry: runtimeRegistry ?? registry,
     infer: infer,
@@ -6620,6 +6777,7 @@ class Fixture {
             'context': {'package_selected': 'opaque'},
             'view': {
               ...presentation(),
+              'fields': workspaceFields,
               'actions': workspaceActions,
               'message':
                   received.isEmpty

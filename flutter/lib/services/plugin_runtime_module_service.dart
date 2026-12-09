@@ -321,6 +321,18 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
   static const _updatedPackageStart =
       'Confirm a new Start on the assigned VPS to use the updated package';
 
+  // Prefill only the replacement's editable form. Opening it does not give
+  // the new package the previous grant, its credentials or any authority.
+  static Map _replacementField(Map field, Map ownerSettings) {
+    final value = ownerSettings[field['id']];
+    return switch ((field['type'], value)) {
+      ('text' || 'choice', String()) ||
+      ('integer', int()) ||
+      ('number', num()) => {...field, 'value': value},
+      _ => field,
+    };
+  }
+
   @override
   Future<Map<String, dynamic>> runWorkspaceAction({
     required WasmPluginRecord record,
@@ -425,7 +437,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         view = Map<String, dynamic>.from(result!['view'] as Map);
       }
       Map? observation;
-      if (opening && unavailable == null) {
+      if (opening && (unavailable == null || previousPackage)) {
         final current = await super.readWorkspaceExecution(
           record,
           ownerCapsuleHex: owner,
@@ -441,12 +453,14 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
               'revision',
             ].every((key) => current?[key] == grant[key]) ||
             !mapEquals(
-              connection,
+              previousPackage ? c : connection,
               await _remote.connection(owner, record.pluginId!),
             )) {
           throw StateError('VPS assignment changed during observation');
         }
-        if (previousPackage) observation = result!['view'] as Map;
+        if (previousPackage && unavailable == null) {
+          observation = result!['view'] as Map;
+        }
       }
       if (activeCapsuleRootHex() != owner ||
           (await registry.resolveRuntimeBinding(record.pluginId!)).packageId !=
@@ -463,6 +477,14 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       return {
         ...view,
         if (previousPackage) ...{
+          if (grant['settings'] is Map &&
+              (view['actions'] as List).any(
+                (a) => a['host'] == 'workspace.start',
+              ))
+            'fields': [
+              for (final field in view['fields'] as List)
+                _replacementField(field as Map, grant['settings'] as Map),
+            ],
           if (observation != null)
             for (final key in [
               'summary',
