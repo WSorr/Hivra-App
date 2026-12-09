@@ -2473,7 +2473,13 @@ void main() {
     });
   }
 
-  for (final operation in ['connect', 'bootstrap', 'update']) {
+  for (final operation in [
+    'connect',
+    'bootstrap',
+    'update',
+    'equalWithDuplicate',
+    'equalWithRollback',
+  ]) {
     test(
       'VPS $operation changes only its authorized installation scope',
       () async {
@@ -2488,25 +2494,33 @@ void main() {
         await Directory(ssh).create();
         final calls = File('${home.path}/service-calls');
         await calls.writeAsString('');
+        final buildFiles = {
+          'bin/hivra-workspace-runner': 'candidate runtime',
+          'bin/libhivra_ffi.so': 'candidate library',
+          'hivra-workspace-runner.service': 'candidate unit',
+          'BUILD-METADATA.txt':
+              'source_commit=${'a' * 40}\nsource_tree=${'b' * 40}\n'
+              'source_dirty=0\nplatform=linux-x64\nworkspace_protocol=1\n'
+              'rust=1.93.0\ndart=3.13.3\n',
+        };
         final archive =
             Archive()
               ..addFile(
-                ArchiveFile.string(
-                  'bin/hivra-workspace-runner',
-                  'candidate runtime',
-                ),
+                ArchiveFile('./', 0, <int>[])
+                  ..isFile = false
+                  ..mode = 0x1ed,
               )
               ..addFile(
-                ArchiveFile.string('bin/libhivra_ffi.so', 'candidate library'),
-              )
-              ..addFile(
-                ArchiveFile.string(
-                  'hivra-workspace-runner.service',
-                  'candidate unit',
-                ),
+                ArchiveFile('./bin/', 0, <int>[])
+                  ..isFile = false
+                  ..mode = 0x1ed,
               );
+        for (final item in buildFiles.entries) {
+          archive.addFile(ArchiveFile.string('./${item.key}', item.value));
+        }
         final bytes = GZipEncoder().encode(TarEncoder().encode(archive))!;
         final protected = <File, List<int>>{};
+        final same = operation.startsWith('equal');
         if (operation != 'bootstrap') {
           await Directory('$base/current/bin').create(recursive: true);
           for (final path in [
@@ -2517,12 +2531,32 @@ void main() {
           ]) {
             final f = File(path);
             await f.writeAsString('retained ${f.uri.pathSegments.last}');
-            protected[f] = await f.readAsBytes();
+            if (!same || !path.startsWith('$base/current/')) {
+              protected[f] = await f.readAsBytes();
+            }
           }
           await Process.run('chmod', [
             '755',
             '$base/current/bin/hivra-workspace-runner',
+            '$base/control',
           ]);
+        }
+        if (same) {
+          await Directory('$base/previous/bin').create(recursive: true);
+          for (final item in buildFiles.entries) {
+            final file = File('$base/current/${item.key}');
+            await file.writeAsString(item.value);
+            protected[file] = await file.readAsBytes();
+            await File('$base/previous/${item.key}').writeAsString(item.value);
+          }
+          await File(
+            '${home.path}/service',
+          ).writeAsString(buildFiles['hivra-workspace-runner.service']!);
+          if (operation == 'equalWithRollback') {
+            final library = File('$base/previous/bin/libhivra_ffi.so');
+            await library.writeAsString('different rollback library');
+            protected[library] = await library.readAsBytes();
+          }
         }
         final keys = File('$ssh/authorized_keys');
         await keys.writeAsString('retained owner key\n');
@@ -2546,28 +2580,43 @@ void main() {
           await f.writeAsString('#!/bin/sh\n${entry.value}\n');
           await Process.run('chmod', ['755', f.path]);
         }
-        final script = PluginWorkspaceRemoteService.installationScript(
-              bytes,
-              sha256.convert(bytes).toString(),
-              'ssh-ed25519 AAAA hivra-workspace-${'f' * 64}',
-              'f' * 64,
-              reinstall: operation == 'update',
-            )
-            .replaceAll('/opt/hivra-workspace', base)
-            .replaceAll('/var/lib/hivra-workspace', data)
-            .replaceAll('/root/.ssh', ssh)
-            .replaceAll(
-              '/etc/systemd/system/hivra-workspace-runner.service',
-              '${home.path}/service',
-            );
-        final result = await Process.run(
-          '/bin/sh',
-          ['-c', script],
-          environment: {
-            'PATH': '${commands.path}:${Platform.environment['PATH']}',
-            'HIVRA_TEST_CONTROL_LOG': calls.path,
-          },
-        );
+        Future<ProcessResult> install({required bool withArchive}) {
+          final script = PluginWorkspaceRemoteService.installationScript(
+                bytes,
+                sha256.convert(bytes).toString(),
+                'ssh-ed25519 AAAA hivra-workspace-${'f' * 64}',
+                'f' * 64,
+                reinstall: operation == 'update' || same,
+                includeArchive: withArchive,
+              )
+              .replaceAll('/opt/hivra-workspace', base)
+              .replaceAll('/var/lib/hivra-workspace', data)
+              .replaceAll('/root/.ssh', ssh)
+              .replaceAll(
+                '/etc/systemd/system/hivra-workspace-runner.service',
+                '${home.path}/service',
+              );
+          expect(script.contains(base64Encode(bytes)), withArchive);
+          return Process.run(
+            '/bin/sh',
+            ['-c', script],
+            environment: {
+              'PATH': '${commands.path}:${Platform.environment['PATH']}',
+              'HIVRA_TEST_CONTROL_LOG': calls.path,
+            },
+          );
+        }
+
+        var result = await install(withArchive: false);
+        if (operation == 'bootstrap' || operation == 'update') {
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          expect(jsonDecode(result.stdout as String), {
+            'archive_required': true,
+          });
+          expect(await calls.readAsString(), isEmpty);
+          expect(Directory('$base/staging').existsSync(), isFalse);
+          result = await install(withArchive: true);
+        }
         expect(result.exitCode, 0, reason: '${result.stderr}');
         expect(jsonDecode(result.stdout as String), {'connected': true});
         expect(await keys.readAsString(), contains('retained owner key'));
@@ -2576,10 +2625,23 @@ void main() {
           contains('hivra-workspace-${'f' * 64}'),
         );
         final serviceCalls = await calls.readAsString();
-        if (operation == 'connect') {
+        if (operation == 'connect' || same) {
           expect(serviceCalls, isEmpty);
           for (final f in protected.entries) {
             expect(await f.key.readAsBytes(), f.value);
+          }
+          if (same) {
+            expect(
+              Directory('$base/previous').existsSync(),
+              operation == 'equalWithRollback',
+            );
+            expect(Directory('$base/staging').existsSync(), isFalse);
+            final keyModified = await keys.lastModified();
+            final repeated = await install(withArchive: false);
+            expect(repeated.exitCode, 0, reason: '${repeated.stderr}');
+            expect(jsonDecode(repeated.stdout as String), {'connected': true});
+            expect(await calls.readAsString(), isEmpty);
+            expect(await keys.lastModified(), keyModified);
           }
         } else {
           expect(

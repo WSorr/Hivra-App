@@ -170,7 +170,7 @@ class PluginWorkspaceRemoteService {
     final sums = await rootBundle.loadString(
       'assets/workspace_runner/SHA256SUMS.txt',
     );
-    verifyDistribution(archive, sums);
+    final distribution = verifyDistribution(archive, sums);
     final previousKey = previous == null ? null : await _key(previous);
     final String pem;
     if (previousKey != null) {
@@ -256,21 +256,30 @@ class PluginWorkspaceRemoteService {
       if (!addressChanged) await saveConnection(c, newKey: newKey);
       final public =
           'ssh-ed25519 ${base64Encode(identity.toPublicKey().encode())} hivra-workspace-${c['executor_id']}';
-      final script = installationScript(
-        archive,
-        sha256.convert(archive).toString(),
-        public,
-        c['executor_id'] as String,
-        reinstall: reinstall,
-      );
-      final result = _json(
-        await _execute(
-          client,
-          'sh -s',
-          utf8.encode(script),
-          timeout: const Duration(minutes: 3),
-        ),
-      );
+      Future<Map<String, dynamic>> install({List<int>? upload}) async {
+        if (!stillOwned()) throw StateError('Capsule changed');
+        final script = _installationScript(
+          distribution.digest,
+          distribution.files,
+          public,
+          c['executor_id'] as String,
+          payload: upload,
+          reinstall: reinstall,
+        );
+        return _json(
+          await _execute(
+            client,
+            'sh -s',
+            utf8.encode(script),
+            timeout: const Duration(minutes: 3),
+          ),
+        );
+      }
+
+      var result = await install();
+      if (result['archive_required'] == true) {
+        result = await install(upload: archive);
+      }
       if (result['connected'] != true) {
         throw StateError('VPS connection was not acknowledged');
       }
@@ -580,7 +589,10 @@ class PluginWorkspaceRemoteService {
     return Map<String, dynamic>.from(value);
   }
 
-  static void verifyDistribution(List<int> bytes, String sums) {
+  static ({String digest, Map<String, String> files}) verifyDistribution(
+    List<int> bytes,
+    String sums,
+  ) {
     final digest = sha256.convert(bytes).toString();
     if (bytes.isEmpty ||
         bytes.length > 16 * 1024 * 1024 ||
@@ -641,6 +653,13 @@ class PluginWorkspaceRemoteService {
         'Runner provenance does not match the supported protocol',
       );
     }
+    return (
+      digest: digest,
+      files: {
+        for (final entry in entries.files.where((e) => e.isFile))
+          entry.name: sha256.convert(entry.content as List<int>).toString(),
+      },
+    );
   }
 
   static String installationScript(
@@ -649,16 +668,39 @@ class PluginWorkspaceRemoteService {
     String publicKey,
     String executorId, {
     bool reinstall = false,
+    bool includeArchive = true,
+  }) {
+    final distribution = verifyDistribution(archive, '$digest  $_archive');
+    return _installationScript(
+      distribution.digest,
+      distribution.files,
+      publicKey,
+      executorId,
+      payload: includeArchive ? archive : null,
+      reinstall: reinstall,
+    );
+  }
+
+  static String _installationScript(
+    String digest,
+    Map<String, String> files,
+    String publicKey,
+    String executorId, {
+    required List<int>? payload,
+    required bool reinstall,
   }) {
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(executorId) ||
-        sha256.convert(archive).toString() != digest ||
         !RegExp(
           r'^ssh-ed25519 [A-Za-z0-9+/=]+ hivra-workspace-[0-9a-f]{64}$',
-        ).hasMatch(publicKey)) {
+        ).hasMatch(publicKey) ||
+        !publicKey.endsWith(' hivra-workspace-$executorId')) {
       throw StateError('Invalid installation input');
     }
     final keyLine =
         'restrict,command="/opt/hivra-workspace/control $executorId" $publicKey';
+    final hashes = files.entries
+        .map((file) => '${file.value}  ${file.key}')
+        .join('\n');
     return '''set -eu
 umask 077
 [ "\$(id -u)" = 0 ]
@@ -667,16 +709,42 @@ command -v systemctl >/dev/null
 command -v runuser >/dev/null
 base=/opt/hivra-workspace
 data=/var/lib/hivra-workspace
+unit=/etc/systemd/system/hivra-workspace-runner.service
 for path in "\$base" "\$data"; do [ ! -L "\$path" ]; done
 mkdir -p "\$base"
 chmod 755 "\$base"
 [ ! -L "\$base/current" ]
 exec 9>"\$base/install.lock"
 flock -n 9
-if [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -x "\$base/current/bin/hivra-workspace-runner" ]; then
+same_distribution() (
+  [ -d "\$1" ] && [ ! -L "\$1" ] || exit 1
+  cd "\$1" || exit 1
+  [ -d ./bin ] && [ ! -L ./bin ] || exit 1
+  for file in ${files.keys.join(' ')}; do
+    [ -f "\$file" ] && [ ! -L "\$file" ] || exit 1
+  done
+  sha256sum -c - >/dev/null 2>&1 <<'HIVRA_HASHES'
+$hashes
+HIVRA_HASHES
+)
+if [ -x "\$base/current/bin/hivra-workspace-runner" ] &&
+   [ -x "\$base/control" ] && [ ! -L "\$base/control" ] &&
+   [ -f "\$unit" ] && [ ! -L "\$unit" ] &&
+   cmp -s "\$unit" "\$base/current/hivra-workspace-runner.service" &&
+   same_distribution "\$base/current"; then
+  # Prune only a byte-identical rollback with the canonical file layout.
+  if same_distribution "\$base/previous" &&
+     [ "\$(find "\$base/previous" -mindepth 1 -print | wc -l)" -eq ${files.length + 1} ]; then
+    rm -rf "\$base/previous"
+  fi
+elif [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -x "\$base/current/bin/hivra-workspace-runner" ]; then
   # A normal Connect cannot repair a missing binary beneath a retained binding.
   # The explicit runtime update owns that operation.
   [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -f "\$data/runner.json" ]
+  if [ "${payload == null ? 0 : 1}" = 0 ]; then
+    printf '%s\\n' '{"archive_required":true}'
+    exit 0
+  fi
 id hivra-workspace >/dev/null 2>&1 || useradd --system --home-dir "\$data" --shell /usr/sbin/nologin hivra-workspace
 install -d -m 700 -o hivra-workspace -g hivra-workspace "\$data"
 [ ! -L "\$base/staging" ] && [ ! -L "\$base/current" ] && [ ! -L "\$base/previous" ]
@@ -689,7 +757,7 @@ rollback() {
     systemctl stop hivra-workspace-runner.service 2>/dev/null || true
     rm -rf /opt/hivra-workspace/current
     mv /opt/hivra-workspace/previous /opt/hivra-workspace/current
-    install -m 644 /opt/hivra-workspace/current/hivra-workspace-runner.service /etc/systemd/system/hivra-workspace-runner.service
+    install -m 644 /opt/hivra-workspace/current/hivra-workspace-runner.service "\$unit"
     systemctl daemon-reload
     systemctl start hivra-workspace-runner.service || true
   fi
@@ -698,7 +766,7 @@ rollback() {
 }
 trap rollback EXIT
 base64 -d >"\$base/staging/runner.tar.gz" <<'HIVRA_ARCHIVE'
-${base64Encode(archive)}
+${payload == null ? '' : base64Encode(payload)}
 HIVRA_ARCHIVE
 printf '%s  %s\\n' '$digest' "\$base/staging/runner.tar.gz" | sha256sum -c - >/dev/null
 tar -xzf "\$base/staging/runner.tar.gz" -C "\$base/staging" --no-same-owner
@@ -711,7 +779,7 @@ rm -rf "\$base/previous"
 if [ -d "\$base/current" ]; then mv "\$base/current" "\$base/previous"; fi
 mv "\$base/staging" "\$base/current"
 switched=1
-install -m 644 "\$base/current/hivra-workspace-runner.service" /etc/systemd/system/hivra-workspace-runner.service
+install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
 cat >"\$base/control" <<'HIVRA_CONTROL'
 #!/bin/sh
 set -eu
@@ -773,13 +841,16 @@ fi
 [ ! -L /root/.ssh ]
 install -d -m 700 /root/.ssh
 [ ! -L /root/.ssh/authorized_keys ]
-touch /root/.ssh/authorized_keys
-chmod 600 /root/.ssh/authorized_keys
 [ ! -L /root/.ssh/authorized_keys.hivra.next ]
-awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
-printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
-chmod 600 /root/.ssh/authorized_keys.hivra.next
-mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
+if [ ! -f /root/.ssh/authorized_keys ] ||
+   ! awk -v expected='$keyLine' -v marker='hivra-workspace-$executorId' '\$NF == marker { count++; exact = (\$0 == expected) } END { exit !(count == 1 && exact) }' /root/.ssh/authorized_keys; then
+  touch /root/.ssh/authorized_keys
+  awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
+  printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
+  chmod 600 /root/.ssh/authorized_keys.hivra.next
+  mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
+fi
+chmod 600 /root/.ssh/authorized_keys
 printf '%s\\n' '{"connected":true}'
 ''';
   }
