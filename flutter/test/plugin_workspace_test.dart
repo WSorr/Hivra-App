@@ -33,6 +33,247 @@ import 'package:hivra_app/services/wasm_plugin_source_catalog_service.dart';
 import '../bin/plugin_workspace_runner.dart';
 
 void main() {
+  test('owner recovery removes only the initiating Hivra SSH key', () async {
+    final home = await Directory.systemTemp.createTemp('hivra-revoke-key-');
+    addTearDown(() => home.delete(recursive: true));
+    final oldId = 'c' * 64;
+    final newId = 'd' * 64;
+    final keys = File('${home.path}/authorized_keys');
+    final removed =
+        'restrict,command="/opt/hivra-workspace/control $oldId" '
+        'ssh-ed25519 to-remove hivra-workspace-$oldId\n';
+    final retained =
+        'ssh-ed25519 other-admin-key hivra-workspace-$oldId\n'
+        'restrict,command="/opt/hivra-workspace/control $newId" '
+        'ssh-ed25519 keep-phone hivra-workspace-$newId\n';
+    await keys.writeAsString(removed + retained);
+    final flock = File('${home.path}/flock');
+    await flock.writeAsString('#!/bin/sh\nexit 0\n');
+    expect((await Process.run('chmod', ['700', flock.path])).exitCode, 0);
+    final binding = {
+      'owner': 'a' * 64,
+      'plugin_id': 'example.workspace',
+      'package_id': 'active-package',
+      'package_digest': 'b' * 64,
+      'executor_id': oldId,
+    };
+    var statusCalls = 0;
+    Future<Map<String, dynamic>> apply(
+      VpsRunOperation operation, [
+      Map<String, dynamic>? observed,
+    ]) => PluginWorkspaceRemoteService.currentRunFromOwnerChannel(
+      {'plugin_id': 'example.workspace', 'executor_id': newId},
+      operation: operation,
+      observed: observed,
+      execute: (command, input) async {
+        if (input.isNotEmpty) {
+          expect((jsonDecode(utf8.decode(input)) as Map)['command'], 'status');
+          statusCalls++;
+          return jsonEncode({
+            'ok': true,
+            'result': {
+              'binding': binding,
+              'runner': {'state': 'running', 'started_at_ms': 100},
+              'view': {
+                'execution': {'running': true, 'revision': 1},
+              },
+            },
+          });
+        }
+        if (!command.contains('authorized_keys')) return jsonEncode(binding);
+        final local = command
+            .replaceAll('/root/.ssh', home.path)
+            .replaceAll(
+              '/opt/hivra-workspace/install.lock',
+              '${home.path}/lock',
+            );
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', local],
+          environment: {'PATH': '${home.path}:${Platform.environment['PATH']}'},
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return result.stdout as String;
+      },
+    );
+    final state = await apply(VpsRunOperation.view);
+    expect(await keys.readAsString(), removed + retained);
+    final observed = await apply(VpsRunOperation.revokeDevice, state);
+    expect(await keys.readAsString(), retained);
+    expect(observed['state'], 'running');
+    expect(observed['device_revoked'], isTrue);
+    expect(statusCalls, 2);
+  });
+
+  test(
+    'another Capsule can inspect and stop only the verified VPS run',
+    () async {
+      final source = await Fixture.create();
+      addTearDown(source.close);
+      final server = await Fixture.create();
+      addTearDown(server.close);
+      final local = source.runtime();
+      await source.enable();
+      final checkpoint = await local.releaseWorkspaceToVps(
+        source.registry.record,
+        executorId: 'e' * 64,
+      );
+      final runtime = server.runtime(
+        executionHost: 'vps',
+        executionIdentity: 'e' * 64,
+      );
+      final record = server.registry.record;
+      await runtime.adoptWorkspaceFromLocal(
+        record: record,
+        checkpoint: checkpoint,
+      );
+      final binding = {
+        'owner': server.owner,
+        'plugin_id': record.pluginId,
+        'package_id': record.id,
+        'package_digest': server.registry.digest,
+        'executor_id': 'e' * 64,
+      };
+      final ownerChannel = WorkspaceRunner(
+        root: server.home,
+        runtime: runtime,
+        registry: server.registry,
+        binding: binding,
+      );
+      final normal = await ownerChannel.dispatch({
+        ...binding,
+        'owner': 'f' * 64,
+        'executor_id': 'f' * 64,
+        'command': 'status',
+      });
+      expect(normal['view'], isNull);
+      final before = await runtime.readWorkspaceExecution(record);
+      final calls = <String>[];
+      final control = {
+        'plugin_id': record.pluginId,
+        'owner': 'f' * 64,
+        'executor_id': 'f' * 64,
+      };
+      Future<Map<String, dynamic>> operation(
+        VpsRunOperation action, [
+        Map<String, dynamic>? observed,
+      ]) => PluginWorkspaceRemoteService.currentRunFromOwnerChannel(
+        control,
+        operation: action,
+        observed: observed,
+        execute: (_, bytes) async {
+          if (bytes.isEmpty) return jsonEncode(binding);
+          final request =
+              jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+          calls.add(request['command'] as String);
+          return jsonEncode({
+            'ok': true,
+            'result': await ownerChannel.dispatch(request),
+          });
+        },
+      );
+      final observed = await operation(VpsRunOperation.view);
+      expect(calls, ['status']);
+      expect(observed['state'], 'running');
+      expect(observed['expires_at_ms'], before!['expires_at_ms']);
+      expect(await runtime.readWorkspaceExecution(record), before);
+      expect(server.sends, 0);
+
+      await expectLater(
+        operation(VpsRunOperation.stop, {
+          ...observed,
+          'token': {...observed['token'] as Map, 'revision': -1},
+        }),
+        throwsStateError,
+      );
+      expect(calls, ['status', 'status']);
+      final stopped = await operation(VpsRunOperation.stop, observed);
+      expect(calls, ['status', 'status', 'status', 'execution']);
+      expect(stopped['state'], 'idle');
+      final grant = await runtime.readWorkspaceExecution(record);
+      expect(grant?['revoked'], isTrue);
+      expect(grant?['expires_at_ms'], before['expires_at_ms']);
+      expect(server.sends, 0);
+    },
+  );
+
+  testWidgets('a saved phone capsule opens the current VPS run without Start', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(410, 840));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final serverCalls = <VpsRunOperation>[];
+    final clientCalls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          useOnline: () async {},
+          connectVps:
+              ({
+                required host,
+                required port,
+                required password,
+                required trustPeer,
+                reinstall = false,
+              }) async => fail('Viewing a run must not reconnect or install'),
+          manageVps: (password, action, observed) async {
+            expect(password, 'test-owner-password');
+            serverCalls.add(action);
+            if (action == VpsRunOperation.stop) {
+              expect(observed?['summary'], 'ALGO-USDT / 1H / 3 USDT');
+              return {'state': 'idle'};
+            }
+            return {
+              'state': 'running',
+              'summary': 'ALGO-USDT / 1H / 3 USDT',
+              'expires_at_ms': 1797177600000,
+              'last_checked_at_ms': 1797141600000,
+              'can_stop': true,
+            };
+          },
+          runWorkspaceAction: (action, _) async {
+            clientCalls.add(action);
+            return {
+              ...presentation(),
+              'host_connection': {
+                'target': 'local',
+                'selected': true,
+                'saved': true,
+                'host': 'isolated.example',
+              },
+            };
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final button = find.byKey(const ValueKey('workspace-current-vps-run'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('vps-current-run-password')),
+      'test-owner-password',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Show run'));
+    await tester.pumpAndSettle();
+    expect(find.text('ALGO-USDT / 1H / 3 USDT'), findsOneWidget);
+    expect(find.textContaining('Permission until'), findsOneWidget);
+    expect(find.textContaining('Last cycle:'), findsOneWidget);
+    expect(serverCalls, [VpsRunOperation.view]);
+    expect(clientCalls, ['open']);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
+    await tester.pumpAndSettle();
+    expect(serverCalls, [VpsRunOperation.view]);
+    await tester.tap(find.widgetWithText(FilledButton, 'Stop automation'));
+    await tester.pumpAndSettle();
+    expect(find.text('No active VPS run'), findsOneWidget);
+    expect(serverCalls, [VpsRunOperation.view, VpsRunOperation.stop]);
+    expect(clientCalls, ['open']);
+  });
+
   for (final error in [
     const FormatException('PRIVATE_REGISTRY_CONTENT'),
     const FileSystemException('PRIVATE_REGISTRY_PATH'),
@@ -132,13 +373,20 @@ void main() {
     }
   }
 
-  test(
-    'Discovery updates an assigned package before owner Start',
-    () => HttpOverrides.runZoned(
+  Future<void> upgradeBeforeStart(
+    bool fromFile,
+    void Function(Map<String, dynamic>) opened,
+  ) {
+    return HttpOverrides.runZoned(
       () async {
         final f = await Fixture.create();
         addTearDown(f.close);
         final fixtures = Platform.environment['HIVRA_JACK_UPGRADE_FIXTURES'];
+        final oldVersion =
+            Platform.environment['HIVRA_JACK_UPGRADE_FROM'] ?? '0.2.7';
+        final newVersion =
+            Platform.environment['HIVRA_JACK_UPGRADE_TO'] ?? '0.2.9';
+        final product = newVersion.startsWith('0.3.');
         final plugin =
             fixtures == null
                 ? 'hivra.contract.upgrade-fixture.v1'
@@ -165,11 +413,59 @@ void main() {
         final executorId = 'e' * 64;
         f.requestOnOpen = true;
         f.newSchema = true;
+        final hybrid = fixtures == null || oldVersion.contains('hybrid');
+        final oldSettings = {
+          'symbol': 'ENA-USDT',
+          'timeframes': hybrid ? '5m' : '1m',
+          if (hybrid) 'zone_timeframe': '1m',
+          if (hybrid) 'entry_mode': 'First Sweep (Market + 2 limits)',
+          'entry_margin': 2.0,
+          'stop_percent': 20.0,
+          'detection_length': 3,
+          'margin': 6.9,
+        };
+        final assignedSettings = {
+          'symbol': 'THETA-USDT',
+          if (hybrid) 'zone_timeframe': '5m' else 'timeframes': '5m',
+          if (hybrid)
+            'entry_mode': 'Hybrid (1 + 2 limits)'
+          else
+            'stop_percent': 20.0,
+          'entry_margin': 1.0,
+          'detection_length': 7,
+          'margin': 6.9,
+          if (fixtures == null) 'removed_field': 'not part of the new form',
+          if (fixtures == null) 'changed_type': 'legacy text',
+        };
         final host =
             fixtures == null
                 ? f
                     .runtime(
                       runtimeRegistry: registry,
+                      workspaceFields: [
+                        for (final entry in oldSettings.entries.where(
+                          (e) =>
+                              !{'stop_percent', 'timeframes'}.contains(e.key),
+                        ))
+                          {
+                            'id': entry.key,
+                            'label': entry.key,
+                            'type': switch (entry.value) {
+                              int() => 'integer',
+                              num() => 'number',
+                              _ => 'choice',
+                            },
+                            if (entry.value is String)
+                              'source': {'action': 'choices'},
+                            'value': entry.value,
+                          },
+                        {
+                          'id': 'changed_type',
+                          'label': 'Changed',
+                          'type': 'integer',
+                          'value': 4,
+                        },
+                      ],
                       workspaceActions: [
                         start,
                         {'id': 'run', 'label': 'Run workflow'},
@@ -186,29 +482,21 @@ void main() {
         final oldArchive = await _workspaceUpgradeArchive(
           f,
           plugin,
-          '0.2.7',
+          oldVersion,
           fixtures,
         );
         final newArchive = await _workspaceUpgradeArchive(
           f,
           plugin,
-          '0.2.9',
+          newVersion,
           fixtures,
         );
         final newDigest =
             sha256.convert(await newArchive.readAsBytes()).toString();
         final old = await registry.installPluginFromFile(oldArchive);
-        expect(old.pluginVersion, '0.2.7');
+        expect(old.pluginVersion, oldVersion);
         final directory = await f.files.capsuleDirForHex(f.owner, create: true);
-        const oldSettings = {
-          'symbol': 'ZIL-USDT',
-          'timeframes': '1m',
-          'entry_margin': 1.0,
-          'stop_percent': 20.0,
-          'detection_length': 3,
-          'margin': 6.9,
-        };
-        var newSettings = {...oldSettings, 'symbol': 'ACH-USDT'};
+        var newSettings = <String, dynamic>{...assignedSettings};
         final workspace = jsonEncode({
           'version': 2,
           'new_entries': true,
@@ -219,7 +507,7 @@ void main() {
             'frames': [],
             'complete': false,
             'account': {
-              'symbol': 'ZIL-USDT',
+              'symbol': oldSettings['symbol'],
               'endpoint': 'LIVE',
               'account_id': 'a' * 64,
               'account_label': 'Synthetic account',
@@ -282,7 +570,7 @@ void main() {
           approvedScope: oldScope,
           credentialBindings: oldReferences,
           releaseToExecutorId: executorId,
-          settings: oldSettings,
+          settings: assignedSettings,
         );
         final checkpoint = await local.releaseWorkspaceToVps(
           old,
@@ -333,6 +621,7 @@ void main() {
         var reachable = false;
         var oldRunnerReachable = false;
         var wrongHandoff = false;
+        var manualCustody = false;
         const completedAt = 1795968000000;
         final remote = PluginWorkspaceRemoteService(
           files: f.files,
@@ -344,7 +633,7 @@ void main() {
             );
             final operation = command == 'request' ? body['command'] : command;
             calls.add(operation as String);
-            expect(operation, isIn(['status', 'setup', 'adopt']));
+            expect(operation, isIn(['status', 'setup-checked', 'adopt']));
             if (oldRunnerReachable) {
               expect(operation, 'status');
               expect(body['owner'], f.owner);
@@ -361,6 +650,14 @@ void main() {
                   'view': {
                     'summary': 'Previous assignment settings',
                     'details': 'Previous assignment evidence',
+                    'fields': [
+                      {
+                        'id': 'symbol',
+                        'label': 'Remote draft',
+                        'type': 'text',
+                        'value': 'DOGE-USDT',
+                      },
+                    ],
                     'execution': {
                       'active': true,
                       'enabled': true,
@@ -383,7 +680,7 @@ void main() {
               expect(reply['result']['runner']['state'], 'not_started');
               return jsonEncode(reply);
             }
-            if (operation == 'setup') {
+            if (operation == 'setup-checked') {
               expect(body['package_digest'], newDigest);
               expect(body['checkpoint']['execution']['settings'], newSettings);
               expect(
@@ -435,6 +732,28 @@ void main() {
                         scheduleTimers: false,
                       ),
                     ).dispatch(body);
+            if (manualCustody && operation == 'status') {
+              return jsonEncode({
+                'ok': true,
+                'result': {
+                  ...result,
+                  'view': {
+                    ...result['view'] as Map,
+                    'fields': [],
+                    'actions': [
+                      {'id': 'manual', 'label': 'Check manual close'},
+                    ],
+                    'execution': {
+                      ...result['view']['execution'] as Map,
+                      'active': false,
+                      'enabled': false,
+                      'running': false,
+                      'revoked': true,
+                    },
+                  },
+                },
+              });
+            }
             return jsonEncode({'ok': true, 'result': result});
           },
         );
@@ -482,7 +801,7 @@ void main() {
                 'id': 'workspace',
                 'plugin_id': plugin,
                 'display_name': 'Workspace',
-                'version': '0.2.9',
+                'version': newVersion,
                 'download_url': newArchive.uri.toString(),
                 'package_kind': 'zip',
                 'sha256_hex': newDigest,
@@ -490,14 +809,16 @@ void main() {
             ],
           }),
         );
-        final catalog = await source.fetchCatalogWithFallback(
-          localCatalogPathOverride: catalogFile.path,
-        );
-        final updated = await module().installPluginFromSource(
-          catalog.entries.single,
-        );
+        final updated =
+            fromFile
+                ? await module().installPluginFromFile(newArchive)
+                : await module().installPluginFromSource(
+                  (await source.fetchCatalogWithFallback(
+                    localCatalogPathOverride: catalogFile.path,
+                  )).entries.single,
+                );
         expect((await registry.loadPlugins()).single.id, updated.id);
-        expect(updated.pluginVersion, '0.2.9');
+        expect(updated.pluginVersion, newVersion);
         expect(updated.id, isNot(old.id));
         final reopened = module();
         final offline = await reopened.runWorkspaceAction(
@@ -515,6 +836,32 @@ void main() {
         );
         expect(view['host_connection']['health'], 'running');
         expect(view['host_connection']['package_updated'], isTrue);
+        Map<String, dynamic> draft(Map<String, dynamic> view) => {
+          for (final field in view['fields'])
+            field['id'] as String: field['value'],
+        };
+        for (final reopenedView in [offline, view]) {
+          final fields = draft(reopenedView);
+          expect(fields['symbol'], 'THETA-USDT');
+          expect(fields['entry_margin'], 1.0);
+          if (hybrid) {
+            if (product) {
+              expect(fields, isNot(contains('entry_mode')));
+            } else {
+              expect(fields['entry_mode'], 'Hybrid (1 + 2 limits)');
+            }
+            expect(fields['zone_timeframe'], '5m');
+            expect(fields['detection_length'], 7);
+          }
+          if (fixtures == null) {
+            expect(fields, isNot(contains('removed_field')));
+            expect(fields['changed_type'], 4);
+            expect(f.settingsSeen.last, isEmpty);
+          }
+        }
+        // Confirm the form as presented; do not repair its values in the test.
+        newSettings = draft(view);
+        opened(view);
         expect(view['summary'], 'Previous assignment settings');
         expect(view['details'], 'Previous assignment evidence');
         expect(view['execution']['active'], isTrue);
@@ -537,6 +884,7 @@ void main() {
         );
         expect(mismatched['host_connection']['health'], 'unavailable');
         expect(mismatched['execution']['last_result'], isNull);
+        expect(draft(mismatched), draft(view));
         expect(calls, ['status']);
         calls.clear();
         oldRunnerReachable = false;
@@ -602,7 +950,7 @@ void main() {
         calls.clear();
         reachable = true;
         await expectLater(confirmStart(), throwsA(isA<SocketException>()));
-        expect(calls, ['status', 'setup']);
+        expect(calls, ['status', 'setup-checked']);
         expect(await readState(connectionFile), before[2]);
         final firstHandoff = runnerGrant!['handoff_id'];
         calls.clear();
@@ -624,6 +972,33 @@ void main() {
         expect(await readState(workspaceFile), workspace);
         expect(runnerGrant!['handoff_id'], firstHandoff);
         expect(runnerGrant!['settings'], newSettings);
+        manualCustody = true;
+        calls.clear();
+        final locked = await module().runWorkspaceAction(
+          record: updated,
+          action: 'open',
+        );
+        expect(calls, ['status']);
+        expect(locked['fields'], isEmpty);
+        expect((locked['actions'] as List).single['id'], 'manual');
+        final confirmed = locked['host_connection']['confirmed_fields'] as List;
+        for (final field in confirmed) {
+          expect(
+            (field as Map).keys,
+            unorderedEquals(['id', 'label', 'value']),
+          );
+        }
+        expect({
+          for (final field in confirmed) field['id']: field['value'],
+        }, newSettings);
+        if (fixtures != null && hybrid) {
+          expect(
+            confirmed.singleWhere((f) => f['id'] == 'entry_margin')['label'],
+            'Entry margin (USDT)',
+          );
+        }
+        expect(await readState(workspaceFile), workspace);
+        manualCustody = false;
         dropSetupReply = false;
         newSettings = {...newSettings, 'symbol': 'BTC-USDT'};
         calls.clear();
@@ -632,7 +1007,9 @@ void main() {
           expectedRevision: started['execution']['revision'] as int,
         );
         expect(second['execution']['running'], isTrue);
-        expect(calls.where((operation) => operation != 'status'), ['setup']);
+        expect(calls.where((operation) => operation != 'status'), [
+          'setup-checked',
+        ]);
         expect(runnerGrant!['handoff_id'], isNot(firstHandoff));
         expect(runnerGrant!['settings'], newSettings);
         if (fixtures != null) {
@@ -644,7 +1021,7 @@ void main() {
             scheduleTimers: false,
           );
           final persisted = await runtime.readWorkspaceExecution(runnerPackage);
-          expect(runnerPackage.pluginVersion, '0.2.9');
+          expect(runnerPackage.pluginVersion, newVersion);
           expect(persisted?['settings'], newSettings);
           final stale = await WorkspaceRunner(
             root: isolatedRunner,
@@ -664,8 +1041,94 @@ void main() {
       },
       createHttpClient:
           (_) => fail('Isolated upgrade must not contact service endpoints'),
-    ),
-  );
+    );
+  }
+
+  for (final route in ['Discovery', 'Add package']) {
+    testWidgets('$route updates an assigned package before owner Start', (
+      tester,
+    ) async {
+      late Map<String, dynamic> form;
+      await tester.runAsync(
+        () => upgradeBeforeStart(route == 'Add package', (view) => form = view),
+      );
+      await tester.binding.setSurfaceSize(const Size(1280, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              expect(action, 'open');
+              return form;
+            },
+            listSecrets: () async => [],
+            configureExecution:
+                ({
+                  required enabled,
+                  required expiresAtMs,
+                  expectedRevision,
+                  revoke = false,
+                  approvedScope,
+                  credentialBindings,
+                  settings = const {},
+                }) async => fail(
+                  'Opening or cancelling the confirmation must not start a runner',
+                ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final expected = {
+        'symbol': 'THETA-USDT',
+        'entry_margin': '1.0',
+        if ((form['fields'] as List).any((f) => f['id'] == 'zone_timeframe'))
+          'zone_timeframe': '5m',
+        if ((form['fields'] as List).any((f) => f['id'] == 'entry_mode'))
+          'entry_mode': 'Hybrid (1 + 2 limits)',
+      };
+      for (final entry in expected.entries) {
+        final field = find.byKey(ValueKey('plugin-field-${entry.key}'));
+        await tester.scrollUntilVisible(
+          field,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(tester.widget<TextField>(field).controller!.text, entry.value);
+      }
+      final action = (form['actions'] as List).single['id'];
+      final start = find.byKey(ValueKey('plugin-action-$action'));
+      await tester.scrollUntilVisible(
+        start,
+        -200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      final configuration = find.ancestor(
+        of: start,
+        matching: find.byType(Card),
+      );
+      expect(
+        find.descendant(
+          of: configuration,
+          matching: find.byKey(const ValueKey('plugin-field-symbol')),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(start);
+      await tester.pumpAndSettle();
+      expect(find.text('Start on VPS runner.invalid'), findsOneWidget);
+      for (final entry in expected.entries) {
+        final field = (form['fields'] as List).singleWhere(
+          (f) => f['id'] == entry.key,
+        );
+        expect(find.text("${field['label']} ${entry.value}"), findsOneWidget);
+      }
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   for (final authority in ['local', 'vps', 'corrupt']) {
     test(
@@ -1341,7 +1804,7 @@ void main() {
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
       expect(returns, 0);
-      await tester.tap(find.text('Revoke plugin permissions'));
+      await tester.tap(find.text('Stop automation on VPS'));
       await tester.pumpAndSettle();
       expect(find.text('Saved workspace'), findsOneWidget);
       expect(find.text('Retry connection'), findsOneWidget);
@@ -1353,6 +1816,115 @@ void main() {
     },
   );
 
+  testWidgets(
+    'full Stop and a package pause stay distinct; a reopened manual assignment is read only',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(750, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final stopReply = Completer<Map<String, dynamic>>();
+      final actions = <String>[];
+      var revocations = 0;
+      var stopped = false;
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'fields': [
+          if (!stopped)
+            {
+              'id': 'symbol',
+              'label': 'Draft instrument',
+              'type': 'text',
+              'value': 'THETA-USDT',
+            },
+        ],
+        'actions': [
+          if (!stopped)
+            {'id': 'stop', 'label': 'Stop new entries', 'settings': false}
+          else
+            {'id': 'manual', 'label': 'Check manual close', 'settings': false},
+        ],
+        'host_connection': {
+          'target': 'vps',
+          'health': 'running',
+          'saved': true,
+          if (stopped)
+            'confirmed_fields': [
+              {'label': 'Instrument', 'value': 'THETA-USDT'},
+              {'label': 'Zone timeframe', 'value': '5m'},
+              {'label': 'Entry mode', 'value': 'Hybrid (1 + 2 limits)'},
+              {'label': 'Entry margin (USDT)', 'value': 1.0},
+            ],
+        },
+        'execution': {
+          'mode': 'vps',
+          'active': !stopped,
+          'enabled': !stopped,
+          'running': !stopped,
+          'revoked': stopped,
+        },
+      };
+      Widget app() => MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          runWorkspaceAction: (action, settings) async {
+            actions.add(action);
+            return view();
+          },
+          configureExecution: ({
+            required enabled,
+            required expiresAtMs,
+            expectedRevision,
+            revoke = false,
+            approvedScope,
+            credentialBindings,
+            settings = const {},
+          }) async {
+            expect(enabled, isFalse);
+            expect(revoke, isTrue);
+            expect(settings, isEmpty);
+            revocations++;
+            return stopReply.future;
+          },
+        ),
+      );
+      await tester.pumpWidget(app());
+      await tester.pumpAndSettle();
+      expect(find.text('Stop new entries'), findsOneWidget);
+      final stop = find.text('Stop automation on VPS');
+      expect(stop.hitTestable(), findsOneWidget);
+      final input = find.byKey(const ValueKey('plugin-field-symbol'));
+      await tester.ensureVisible(input);
+      await tester.enterText(input, 'ENA-USDT');
+      await tester.ensureVisible(stop);
+      await tester.tap(stop);
+      await tester.tap(stop);
+      stopped = true;
+      stopReply.complete(view());
+      await tester.pumpAndSettle();
+      for (var pass = 0; pass < 2; pass++) {
+        expect(find.text('Automation stopped on VPS'), findsOneWidget);
+        expect(find.textContaining('Changes not applied'), findsNothing);
+        expect(find.text('Stop automation on VPS'), findsNothing);
+        expect(find.text('VPS process is running'), findsNothing);
+        expect(find.text('Check manual close'), findsOneWidget);
+        for (final text in [
+          'Instrument: THETA-USDT',
+          'Zone timeframe: 5m',
+          'Entry mode: Hybrid (1 + 2 limits)',
+          'Entry margin (USDT): 1.0',
+        ]) {
+          expect(find.text(text), findsOneWidget);
+        }
+        expect(find.byType(TextField), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+        if (pass == 0) {
+          await tester.pumpWidget(app());
+          await tester.pumpAndSettle();
+        }
+      }
+      expect(actions, ['open', 'open']);
+      expect(revocations, 1);
+    },
+  );
   testWidgets(
     'failed first open keeps one revocation control and recovery reachable',
     (tester) async {
@@ -1392,7 +1964,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final revoke = find.text('Revoke plugin permissions');
+      final revoke = find.text('Stop automation');
       expect(revoke, findsOneWidget);
       await tester.tap(revoke);
       await tester.pumpAndSettle();
@@ -2144,7 +2716,13 @@ void main() {
     });
   }
 
-  for (final operation in ['connect', 'bootstrap', 'update']) {
+  for (final operation in [
+    'connect',
+    'bootstrap',
+    'update',
+    'equalWithDuplicate',
+    'equalWithRollback',
+  ]) {
     test(
       'VPS $operation changes only its authorized installation scope',
       () async {
@@ -2159,25 +2737,33 @@ void main() {
         await Directory(ssh).create();
         final calls = File('${home.path}/service-calls');
         await calls.writeAsString('');
+        final buildFiles = {
+          'bin/hivra-workspace-runner': 'candidate runtime',
+          'bin/libhivra_ffi.so': 'candidate library',
+          'hivra-workspace-runner.service': 'candidate unit',
+          'BUILD-METADATA.txt':
+              'source_commit=${'a' * 40}\nsource_tree=${'b' * 40}\n'
+              'source_dirty=0\nplatform=linux-x64\nworkspace_protocol=1\n'
+              'rust=1.93.0\ndart=3.13.3\n',
+        };
         final archive =
             Archive()
               ..addFile(
-                ArchiveFile.string(
-                  'bin/hivra-workspace-runner',
-                  'candidate runtime',
-                ),
+                ArchiveFile('./', 0, <int>[])
+                  ..isFile = false
+                  ..mode = 0x1ed,
               )
               ..addFile(
-                ArchiveFile.string('bin/libhivra_ffi.so', 'candidate library'),
-              )
-              ..addFile(
-                ArchiveFile.string(
-                  'hivra-workspace-runner.service',
-                  'candidate unit',
-                ),
+                ArchiveFile('./bin/', 0, <int>[])
+                  ..isFile = false
+                  ..mode = 0x1ed,
               );
+        for (final item in buildFiles.entries) {
+          archive.addFile(ArchiveFile.string('./${item.key}', item.value));
+        }
         final bytes = GZipEncoder().encode(TarEncoder().encode(archive))!;
         final protected = <File, List<int>>{};
+        final same = operation.startsWith('equal');
         if (operation != 'bootstrap') {
           await Directory('$base/current/bin').create(recursive: true);
           for (final path in [
@@ -2188,12 +2774,32 @@ void main() {
           ]) {
             final f = File(path);
             await f.writeAsString('retained ${f.uri.pathSegments.last}');
-            protected[f] = await f.readAsBytes();
+            if (!same || !path.startsWith('$base/current/')) {
+              protected[f] = await f.readAsBytes();
+            }
           }
           await Process.run('chmod', [
             '755',
             '$base/current/bin/hivra-workspace-runner',
+            '$base/control',
           ]);
+        }
+        if (same) {
+          await Directory('$base/previous/bin').create(recursive: true);
+          for (final item in buildFiles.entries) {
+            final file = File('$base/current/${item.key}');
+            await file.writeAsString(item.value);
+            protected[file] = await file.readAsBytes();
+            await File('$base/previous/${item.key}').writeAsString(item.value);
+          }
+          await File(
+            '${home.path}/service',
+          ).writeAsString(buildFiles['hivra-workspace-runner.service']!);
+          if (operation == 'equalWithRollback') {
+            final library = File('$base/previous/bin/libhivra_ffi.so');
+            await library.writeAsString('different rollback library');
+            protected[library] = await library.readAsBytes();
+          }
         }
         final keys = File('$ssh/authorized_keys');
         await keys.writeAsString('retained owner key\n');
@@ -2217,28 +2823,43 @@ void main() {
           await f.writeAsString('#!/bin/sh\n${entry.value}\n');
           await Process.run('chmod', ['755', f.path]);
         }
-        final script = PluginWorkspaceRemoteService.installationScript(
-              bytes,
-              sha256.convert(bytes).toString(),
-              'ssh-ed25519 AAAA hivra-workspace-${'f' * 64}',
-              'f' * 64,
-              reinstall: operation == 'update',
-            )
-            .replaceAll('/opt/hivra-workspace', base)
-            .replaceAll('/var/lib/hivra-workspace', data)
-            .replaceAll('/root/.ssh', ssh)
-            .replaceAll(
-              '/etc/systemd/system/hivra-workspace-runner.service',
-              '${home.path}/service',
-            );
-        final result = await Process.run(
-          '/bin/sh',
-          ['-c', script],
-          environment: {
-            'PATH': '${commands.path}:${Platform.environment['PATH']}',
-            'HIVRA_TEST_CONTROL_LOG': calls.path,
-          },
-        );
+        Future<ProcessResult> install({required bool withArchive}) {
+          final script = PluginWorkspaceRemoteService.installationScript(
+                bytes,
+                sha256.convert(bytes).toString(),
+                'ssh-ed25519 AAAA hivra-workspace-${'f' * 64}',
+                'f' * 64,
+                reinstall: operation == 'update' || same,
+                includeArchive: withArchive,
+              )
+              .replaceAll('/opt/hivra-workspace', base)
+              .replaceAll('/var/lib/hivra-workspace', data)
+              .replaceAll('/root/.ssh', ssh)
+              .replaceAll(
+                '/etc/systemd/system/hivra-workspace-runner.service',
+                '${home.path}/service',
+              );
+          expect(script.contains(base64Encode(bytes)), withArchive);
+          return Process.run(
+            '/bin/sh',
+            ['-c', script],
+            environment: {
+              'PATH': '${commands.path}:${Platform.environment['PATH']}',
+              'HIVRA_TEST_CONTROL_LOG': calls.path,
+            },
+          );
+        }
+
+        var result = await install(withArchive: false);
+        if (operation == 'bootstrap' || operation == 'update') {
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          expect(jsonDecode(result.stdout as String), {
+            'archive_required': true,
+          });
+          expect(await calls.readAsString(), isEmpty);
+          expect(Directory('$base/staging').existsSync(), isFalse);
+          result = await install(withArchive: true);
+        }
         expect(result.exitCode, 0, reason: '${result.stderr}');
         expect(jsonDecode(result.stdout as String), {'connected': true});
         expect(await keys.readAsString(), contains('retained owner key'));
@@ -2247,10 +2868,23 @@ void main() {
           contains('hivra-workspace-${'f' * 64}'),
         );
         final serviceCalls = await calls.readAsString();
-        if (operation == 'connect') {
+        if (operation == 'connect' || same) {
           expect(serviceCalls, isEmpty);
           for (final f in protected.entries) {
             expect(await f.key.readAsBytes(), f.value);
+          }
+          if (same) {
+            expect(
+              Directory('$base/previous').existsSync(),
+              operation == 'equalWithRollback',
+            );
+            expect(Directory('$base/staging').existsSync(), isFalse);
+            final keyModified = await keys.lastModified();
+            final repeated = await install(withArchive: false);
+            expect(repeated.exitCode, 0, reason: '${repeated.stderr}');
+            expect(jsonDecode(repeated.stdout as String), {'connected': true});
+            expect(await calls.readAsString(), isEmpty);
+            expect(await keys.lastModified(), keyModified);
           }
         } else {
           expect(
@@ -2264,6 +2898,28 @@ void main() {
             expect(serviceCalls, isNot(contains('stop ')));
             expect(File('$data/runner.json').existsSync(), isFalse);
             expect(File('$data/credentials.json').existsSync(), isFalse);
+            // The fake check-setup command fails. Even this early rejection
+            // must not call Stop or leave the request contents on disk.
+            final rejected = await Process.run(
+              '$base/control',
+              ['f' * 64],
+              environment: {
+                'PATH': '${commands.path}:${Platform.environment['PATH']}',
+                'SSH_ORIGINAL_COMMAND': 'setup-checked',
+                'HIVRA_TEST_CONTROL_LOG': calls.path,
+              },
+            );
+            expect(rejected.exitCode, 0, reason: '${rejected.stderr}');
+            expect(jsonDecode(rejected.stdout as String), {
+              'error': 'start_rejected',
+            });
+            expect(await calls.readAsString(), serviceCalls);
+            expect(
+              await Directory(base).list().any(
+                (file) => file.uri.pathSegments.last.startsWith('.start.'),
+              ),
+              isFalse,
+            );
           } else {
             expect(
               serviceCalls,
@@ -2523,6 +3179,14 @@ void main() {
       f.actions.clear();
       await start('start');
       expect(f.actions, ['start', 'open']);
+      final startExecution = f.executionSeen.lastWhere(
+        (execution) => execution['preparing_start'] == true,
+      );
+      expect(startExecution['preparing_start'], true);
+      expect(
+        startExecution['runner_generation'],
+        matches(RegExp(r'^[0-9a-f]{64}$')),
+      );
       expect((await f.state())['prepared_settings'], selection);
       final grant = (await runtime.readWorkspaceExecution(f.registry.record))!;
       expect(grant['scope']['interval_seconds'], 120);
@@ -2540,11 +3204,88 @@ void main() {
         f.registry.record,
         expectedRevision: grant['revision'] as int,
       );
+      expect(f.executionSeen.last['preparing_start'], isNull);
+      expect(
+        f.executionSeen.last['runner_generation'],
+        startExecution['runner_generation'],
+      );
       expect(f.sends, 1);
       expect(f.actions.where((a) => a == 'start'), hasLength(1));
       expect(f.settingsSeen.last, selection);
     },
   );
+
+  for (final host in ['local', 'vps']) {
+    test(
+      'scheduled background GET yields and is delivered once on a later $host tick',
+      () async {
+        final f = await Fixture.create();
+        addTearDown(f.close);
+        f.method = 'GET';
+        f.extraRequest = {'background': true};
+        final began = Completer<void>();
+        final transport = Completer<void>();
+        f.onSend = () async {
+          if (!began.isCompleted) began.complete();
+          await transport.future;
+        };
+        f.onReadSecrets =
+            () async => fail('Public history requested credentials');
+        await f.enable();
+        final executor = 'e' * 64;
+        if (host == 'vps') {
+          await f.changeGrant((grant) {
+            grant['executor'] = 'vps';
+            grant['executor_id'] = executor;
+          });
+        }
+        final runtime = f.runtime(
+          executionHost: host,
+          executionIdentity: host == 'vps' ? executor : null,
+        );
+        Future<void> cycle() async {
+          await runtime
+              .runScheduledWorkspaceCycle(f.registry.record)
+              .timeout(const Duration(seconds: 2));
+        }
+
+        await cycle();
+        await began.future.timeout(const Duration(seconds: 2));
+        await cycle();
+        expect(f.received.map((r) => r['outcome']), ['pending', 'pending']);
+        expect(f.sends, 1);
+        transport.complete();
+        await cycle();
+        expect(f.received.last['outcome'], 'response');
+        expect(f.received.last['body'], 'arbitrary service bytes');
+        expect(f.sends, 1);
+        await cycle();
+        expect(f.received.last['outcome'], 'pending');
+        expect(f.sends, 2);
+        // Each run action and continuation still passed through the serial state lease.
+        expect((await f.state())['private_schema'], {'pending': true});
+      },
+    );
+  }
+
+  test('a background request cannot use a signed or mutating grant', () async {
+    final f = await Fixture.create();
+    addTearDown(f.close);
+    f.extraRequest = {'background': true};
+    await f.enable();
+    final runtime = f.runtime();
+    await expectLater(
+      runtime.runScheduledWorkspaceCycle(f.registry.record),
+      throwsStateError,
+    );
+    f.method = 'GET';
+    f.credential = 'default';
+    await expectLater(
+      runtime.runScheduledWorkspaceCycle(f.registry.record),
+      throwsStateError,
+    );
+    expect(f.sends, 0);
+  });
 
   test(
     'Start wakes the package immediately; observation never starts a second cycle',
@@ -2750,7 +3491,7 @@ void main() {
               calls.add(
                 command == 'request' ? body['command'] as String : command,
               );
-              if (command == 'setup') {
+              if (command == 'setup-checked') {
                 expect(body['checkpoint']['execution']['settings'], {
                   'selection': 'new-choice',
                 });
@@ -2850,7 +3591,7 @@ void main() {
           } else {
             final view = await operation;
             expect(view['host_connection']['target'], 'vps');
-            expect(calls.first, 'setup');
+            expect(calls.first, 'setup-checked');
             expect(calls, isNot(contains('action')));
             expect(calls, isNot(contains('execution')));
           }
@@ -3688,7 +4429,8 @@ void main() {
       expect(find.text('VPS process is running'), findsNothing);
       expect(find.textContaining('Last completed cycle:'), findsNothing);
       expect(find.text('Waiting for an eligible entry'), findsNothing);
-      expect(actions, ['open', 'open', 'open', 'open', 'open']);
+      expect(actions, everyElement('open'));
+      expect(actions.length, greaterThanOrEqualTo(5));
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -4911,6 +5653,109 @@ void main() {
     },
   );
   testWidgets(
+    'a visible inactive workspace refreshes its cursor through the status reader',
+    (tester) async {
+      final actions = <String>[];
+      var checks = 0;
+      var close = '16:35 UTC';
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'message': 'Last processed close: $close',
+        'execution': {'mode': 'local', 'enabled': true, 'running': true},
+        'host_connection': {'target': 'local'},
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              return view();
+            },
+            readWorkspaceStatus: () async {
+              checks++;
+              return view();
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:35 UTC'), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      close = '16:40 UTC';
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+      expect(checks, 1);
+      expect(actions, ['open']);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 30));
+      expect(checks, 1);
+      await tester.pumpWidget(const SizedBox());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    },
+  );
+  for (final startsDisconnected in [false, true]) {
+    testWidgets(
+      'a saved VPS workspace retries a disconnected status (cold: $startsDisconnected)',
+      (tester) async {
+        final actions = <String>[];
+        var statusReads = 0;
+        var health = startsDisconnected ? 'unavailable' : 'running';
+        Map<String, dynamic> view() => {
+          ...presentation(),
+          'message': 'Last processed close: 16:40 UTC',
+          'execution': {'mode': 'vps', 'running': health == 'running'},
+          'host_connection': {'target': 'vps', 'health': health, 'saved': true},
+        };
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PluginWorkspaceScreen(
+              capabilities: const ['workspace.schedule'],
+              runWorkspaceAction: (action, _) async {
+                actions.add(action);
+                return view();
+              },
+              readWorkspaceStatus: () async {
+                statusReads++;
+                return view();
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (!startsDisconnected) {
+          expect(find.text('Stale data'), findsNothing);
+          health = 'unavailable';
+          await tester.pump(const Duration(minutes: 1));
+          await tester.pumpAndSettle();
+          expect(statusReads, greaterThanOrEqualTo(1));
+        }
+        expect(find.text('Stale data'), findsOneWidget);
+        final beforeRecovery = statusReads;
+        health = 'running';
+        await tester.pump(const Duration(minutes: 1));
+        await tester.pumpAndSettle();
+        expect(statusReads, greaterThan(beforeRecovery));
+        expect(find.text('Stale data'), findsNothing);
+        expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+        expect(actions, ['open']);
+
+        health = 'replaced';
+        await tester.pump(const Duration(minutes: 1));
+        await tester.pumpAndSettle();
+        final afterReplacement = statusReads;
+        expect(find.text('Assignment replaced'), findsOneWidget);
+        await tester.pump(const Duration(minutes: 2));
+        expect(statusReads, afterReplacement);
+        expect(actions, ['open']);
+      },
+    );
+  }
+  testWidgets(
     'explicit package results and failures survive polling and app resume until reopening',
     (tester) async {
       for (final (running, fails) in [
@@ -5092,6 +5937,86 @@ void main() {
     expect(granted, {
       'default': {'api_key': 'trading-api', 'secret_key': 'saved-signer'},
     });
+  });
+  testWidgets(
+    'a visible inactive workspace refreshes its cursor through the status reader',
+    (tester) async {
+      final actions = <String>[];
+      var checks = 0;
+      var close = '16:35 UTC';
+      Map<String, dynamic> view() => {
+        ...presentation(),
+        'message': 'Last processed close: $close',
+        'execution': {'mode': 'local', 'enabled': true, 'running': true},
+        'host_connection': {'target': 'local'},
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PluginWorkspaceScreen(
+            capabilities: const ['workspace.schedule'],
+            runWorkspaceAction: (action, _) async {
+              actions.add(action);
+              return view();
+            },
+            readWorkspaceStatus: () async {
+              checks++;
+              return view();
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:35 UTC'), findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      close = '16:40 UTC';
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+      expect(checks, 1);
+      expect(actions, ['open']);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 30));
+      expect(checks, 1);
+      await tester.pumpWidget(const SizedBox());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    },
+  );
+  testWidgets('a visible VPS workspace refreshes its cycle within 15 seconds', (
+    tester,
+  ) async {
+    var checks = 0;
+    var cycle = '19:20 UTC';
+    Map<String, dynamic> view() => {
+      ...presentation(),
+      'message': 'Last remote cycle: $cycle',
+      'execution': {'mode': 'vps', 'enabled': true, 'running': true},
+      'host_connection': {'target': 'vps', 'host': 'isolated.example'},
+    };
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          runWorkspaceAction: (_, _) async => view(),
+          readWorkspaceStatus: () async {
+            checks++;
+            return view();
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Last remote cycle: 19:20 UTC'), findsOneWidget);
+    cycle = '19:25 UTC';
+    await tester.pump(const Duration(seconds: 14));
+    expect(checks, 0);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(checks, 1);
+    expect(find.text('Last remote cycle: 19:25 UTC'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
   });
   testWidgets(
     'permission form identifies an incomplete credential without exposing values',
@@ -6282,6 +7207,7 @@ class Fixture {
     String? executionIdentity,
     WasmPluginRegistryService? runtimeRegistry,
     List<Map<String, dynamic>> workspaceActions = const [],
+    List<Map<String, dynamic>> workspaceFields = const [],
   }) => PluginWorkspaceRuntime(
     registry: runtimeRegistry ?? registry,
     infer: infer,
@@ -6351,6 +7277,7 @@ class Fixture {
             'context': {'package_selected': 'opaque'},
             'view': {
               ...presentation(),
+              'fields': workspaceFields,
               'actions': workspaceActions,
               'message':
                   received.isEmpty

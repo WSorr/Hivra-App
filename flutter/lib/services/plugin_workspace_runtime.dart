@@ -13,6 +13,14 @@ import 'capsule_file_store.dart';
 import 'plugin_host_api_service.dart';
 import 'wasm_plugin_registry_service.dart';
 
+class _BackgroundRead {
+  final String binding;
+  final String request;
+  Map<String, dynamic>? result;
+
+  _BackgroundRead(this.binding, this.request);
+}
+
 /// The single workspace executor shared by app and headless hosts.
 /// Credentials are host ports; package state remains opaque.
 class PluginWorkspaceRuntime {
@@ -32,7 +40,20 @@ class PluginWorkspaceRuntime {
   static final Map<String, String> _scheduledBindings = {};
   static final Map<String, Object> _scheduledGenerations = {};
   static final Map<String, Map<String, dynamic>> _cycleObservations = {};
+  static final Map<String, _BackgroundRead> _backgroundReads = {};
   static const _executionFile = 'workspace-execution.v1.json';
+  static final String _processGeneration =
+      sha256.convert(_handoffNonce()).toString();
+
+  static String _runnerGeneration(Map<String, dynamic> control) =>
+      sha256
+          .convert(
+            utf8.encode(
+              '$_processGeneration:${control['owner']}:${control['plugin_id']}:'
+              '${control['revision']}:${control['package_digest']}',
+            ),
+          )
+          .toString();
   final WasmPluginRegistryService registry;
   final PluginHostApiService pluginHostApi;
   final CapsuleFileStore _fileStore;
@@ -204,6 +225,7 @@ class PluginWorkspaceRuntime {
     bool preparingStart = false,
     Future<void> Function(Map<String, dynamic>, Map<String, dynamic>?)?
     saveStart,
+    Map<String, dynamic>? preparingControl,
   }) async {
     final pluginId = record.pluginId!;
     final directory = await _fileStore.capsuleDirForHex(
@@ -280,9 +302,14 @@ class PluginWorkspaceRuntime {
             if (effectiveSettings.isNotEmpty) 'settings': effectiveSettings,
             'observed_at_ms': DateTime.now().toUtc().millisecondsSinceEpoch,
             'execution': {
-              if (runnerGeneration != null && ownsExecution)
-                'runner_generation': runnerGeneration,
-              if (preparingStart || saveStart != null) 'preparing_start': true,
+              if (choiceAccess == null && (preparingControl ?? current) != null)
+                'runner_generation': _runnerGeneration(
+                  (preparingControl ?? current)!,
+                ),
+              if (preparingStart ||
+                  preparingControl != null ||
+                  saveStart != null)
+                'preparing_start': true,
               'enabled':
                   ownsExecution &&
                   current?['version'] == 2 &&
@@ -393,11 +420,11 @@ class PluginWorkspaceRuntime {
     }
 
     var output = await invoke(action);
-    if (saveStart != null) {
+    if (saveStart != null || preparingStart) {
       if ((output['requests'] as List).isNotEmpty) {
         throw StateError('Start may only prepare the scheduled workflow');
       }
-      await saveStart(currentView!, persistent ? state : null);
+      await saveStart?.call(currentView!, persistent ? state : null);
       return currentView!;
     }
     for (var steps = 0; steps < 512; steps++) {
@@ -495,16 +522,40 @@ class PluginWorkspaceRuntime {
                     control!['scope']['access'] as Map,
                   )
                   : <String, dynamic>{'version': 2, 'network': []});
-          result = await _capabilities.http(
-            request,
-            access: access,
-            readCredentials: () => secrets(request),
-            // A temporary chooser approval is bound to the displayed package.
-            authorize:
-                choiceAccessApproved
-                    ? () => bound('network.http')
-                    : () => accessFor(request),
-          );
+          if (request['background'] == true) {
+            if (readOnly ||
+                choiceAccess != null ||
+                control?['scope']?['action'] != action ||
+                request['method'] != 'GET' ||
+                request['credential'] != null ||
+                request['auth'] != null ||
+                request['body'] != null ||
+                request['headers'] != null) {
+              throw StateError(
+                'Background requests require a scheduled public GET',
+              );
+            }
+            await accessFor(request);
+            result = _pollBackgroundGet(
+              '$owner::$pluginId',
+              '$executionHost::$executionIdentity::${record.id}::$digest::'
+                  '$invocationRevision::$runnerGeneration',
+              request,
+              access,
+              () => accessFor(request),
+            );
+          } else {
+            result = await _capabilities.http(
+              request,
+              access: access,
+              readCredentials: () => secrets(request),
+              // A temporary chooser approval is bound to the displayed package.
+              authorize:
+                  choiceAccessApproved
+                      ? () => bound('network.http')
+                      : () => accessFor(request),
+            );
+          }
         case 'storage.read':
         case 'storage.write':
           await bound('state.plugin.read_write');
@@ -776,6 +827,7 @@ class PluginWorkspaceRuntime {
             record,
             startAction!,
             settings,
+            preparingControl: control,
             saveStart: (view, workspace) async {
               final prepared = view['schedule'];
               if (scope['action'] == null ||
@@ -799,6 +851,46 @@ class PluginWorkspaceRuntime {
       return {'execution': _executionPresentation(control, null)};
     }
     return runWorkspaceAction(record: record, action: 'open');
+  }
+
+  Map<String, dynamic> _pollBackgroundGet(
+    String workspaceKey,
+    String binding,
+    Map<String, dynamic> request,
+    Map<String, dynamic> access,
+    Future<void> Function() authorize,
+  ) {
+    final transfer =
+        Map<String, dynamic>.from(request)
+          ..remove('id')
+          ..remove('continuation')
+          ..remove('background');
+    final fingerprint = jsonEncode(transfer);
+    final existing = _backgroundReads[workspaceKey];
+    if (existing != null && existing.binding == binding) {
+      if (existing.request != fingerprint) {
+        return {'outcome': 'not_dispatched', 'error': 'background_slot_busy'};
+      }
+      final ready = existing.result;
+      if (ready == null) return {'outcome': 'pending'};
+      _backgroundReads.remove(workspaceKey);
+      return ready;
+    }
+    final read = _BackgroundRead(binding, fingerprint);
+    _backgroundReads[workspaceKey] = read;
+    unawaited(() async {
+      final result = await _capabilities.http(
+        transfer,
+        access: access,
+        readCredentials:
+            () async => throw StateError('Background GET is public'),
+        authorize: authorize,
+      );
+      // Delivery is polled under the workspace lease. This task never writes
+      // workspace state and cannot publish a result for a replacement grant.
+      if (identical(_backgroundReads[workspaceKey], read)) read.result = result;
+    }());
+    return {'outcome': 'pending'};
   }
 
   static List<int> _handoffNonce() {
@@ -1114,6 +1206,19 @@ class PluginWorkspaceRuntime {
               'workspace.v1.json',
             ) !=
             null;
+        if (previous == null &&
+            preserveWorkspace &&
+            checkpoint['effects'] != null &&
+            await _fileStore.readPluginState(
+                  directory,
+                  record.pluginId!,
+                  'external_effects.v1.json',
+                ) !=
+                checkpoint['effects']) {
+          throw StateError(
+            'Retained workspace has different delivery evidence',
+          );
+        }
         await _fileStore.restorePluginCheckpoint(directory, record.pluginId!, {
           if (checkpoint['workspace'] != null && !preserveWorkspace)
             'workspace.v1.json': checkpoint['workspace'] as String,
@@ -1124,7 +1229,7 @@ class PluginWorkspaceRuntime {
             'package_id': record.id,
             'handoff_digest': digest,
           }),
-        }, replaceSealed: previous != null);
+        }, replaceSealed: previous != null || preserveWorkspace);
         newlyAdopted = true;
         return true;
       }, authorityOnly: true),
@@ -1521,6 +1626,8 @@ class PluginWorkspaceRuntime {
     'credentials': control['credentials'] ?? const {},
     'revoked': control['revoked'] == true,
     'revision': control['revision'],
+    if (executionHost == 'vps' && control['handoff_id'] is String)
+      'handoff_id': control['handoff_id'],
     'expires_at_ms': control['expires_at_ms'],
     'last_checked_at_ms': observation?['last_checked_at_ms'],
     'last_result': observation?['last_result'],
@@ -1553,64 +1660,74 @@ class PluginWorkspaceRuntime {
       return;
     }
     _scheduledTimers.remove(key)?.cancel();
+    _backgroundReads.remove(key);
     _cycleObservations.remove(key);
     final generation = Object();
     _scheduledBindings[key] = binding;
     _scheduledGenerations[key] = generation;
     _scheduledHosts[key] = this;
-    void arm({bool immediately = false}) {
-      _scheduledTimers[key] = Timer(
-        immediately
-            ? Duration.zero
-            : Duration(seconds: control['scope']['interval_seconds']),
-        () async {
+    final interval = Duration(seconds: control['scope']['interval_seconds']);
+    final fixedCadence = control['scope']['cadence'] == 'fixed';
+    void arm({Duration? delay}) {
+      _scheduledTimers[key] = Timer(delay ?? interval, () async {
+        final tick = Stopwatch()..start();
+        if (!identical(_scheduledGenerations[key], generation)) return;
+        if (!_isStillOwnedBy(owner)) {
+          _clearSchedule(key);
+          return;
+        }
+        try {
+          final current = await _readExecution(record, owner);
           if (!identical(_scheduledGenerations[key], generation)) return;
-          if (!_isStillOwnedBy(owner)) {
+          if (current == null || !workspaceExecutionIsActive(current)) {
             _clearSchedule(key);
             return;
           }
+          await runScheduledWorkspaceCycle(
+            record,
+            expectedRevision: control['revision'] as int,
+          );
+        } catch (_) {
+          if (!identical(_scheduledGenerations[key], generation)) return;
+          // Do not render network URLs, credentials or arbitrary provider text.
           try {
-            final current = await _readExecution(record, owner);
+            final latest = await _readExecution(record, owner);
             if (!identical(_scheduledGenerations[key], generation)) return;
-            if (current == null || !workspaceExecutionIsActive(current)) {
+            if (latest != null) {
+              _cycleObservations[key] = {
+                ...?_cycleObservations[key],
+                'last_error': 'Cycle unavailable; no unverified retry',
+              };
+            } else {
               _clearSchedule(key);
-              return;
             }
-            await runScheduledWorkspaceCycle(
-              record,
-              expectedRevision: control['revision'] as int,
-            );
           } catch (_) {
-            if (!identical(_scheduledGenerations[key], generation)) return;
-            // Do not render network URLs, credentials or arbitrary provider text.
-            try {
-              final latest = await _readExecution(record, owner);
-              if (!identical(_scheduledGenerations[key], generation)) return;
-              if (latest != null) {
-                _cycleObservations[key] = {
-                  ...?_cycleObservations[key],
-                  'last_error': 'Cycle unavailable; no unverified retry',
-                };
-              } else {
-                _clearSchedule(key);
-              }
-            } catch (_) {
-              if (identical(_scheduledGenerations[key], generation)) {
-                _clearSchedule(key);
-              }
+            if (identical(_scheduledGenerations[key], generation)) {
+              _clearSchedule(key);
             }
           }
-          if (identical(_scheduledGenerations[key], generation) &&
-              identical(_scheduledHosts[key], this)) {
-            arm();
-          }
-        },
-      );
+        }
+        if (identical(_scheduledGenerations[key], generation) &&
+            identical(_scheduledHosts[key], this)) {
+          arm(
+            delay:
+                fixedCadence
+                    ? Duration(
+                      microseconds:
+                          interval.inMicroseconds -
+                          tick.elapsedMicroseconds.remainder(
+                            interval.inMicroseconds,
+                          ),
+                    )
+                    : null,
+          );
+        }
+      });
     }
 
     // Explicit Start wakes the package now. Reopening/resuming only restores
     // the interval; service history and cooldowns remain package concerns.
-    arm(immediately: runImmediately);
+    arm(delay: runImmediately ? Duration.zero : null);
   }
 
   static void _clearSchedule(String key) {
@@ -1618,6 +1735,7 @@ class PluginWorkspaceRuntime {
     _scheduledBindings.remove(key);
     _scheduledGenerations.remove(key);
     _scheduledTimers.remove(key)?.cancel();
+    _backgroundReads.remove(key);
     _cycleObservations.remove(key);
   }
 

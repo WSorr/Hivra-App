@@ -1,5 +1,7 @@
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
+use sha2::{Digest, Sha256};
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 
 pub const HOST_ABI_V2: &str = "hivra_host_abi_v2";
@@ -60,6 +62,39 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+#[derive(Default)]
+struct ModuleCache(Mutex<Option<([u8; 32], Module)>>);
+
+static MODULE_CACHE: ModuleCache = ModuleCache(Mutex::new(None));
+
+impl ModuleCache {
+    fn get(&self, module_bytes: &[u8]) -> Result<Module, RuntimeError> {
+        let digest: [u8; 32] = Sha256::digest(module_bytes).into();
+        let mut cached = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((key, module)) = cached.as_ref() {
+            if *key == digest {
+                return Ok(module.clone());
+            }
+        }
+
+        // A replacement may not keep the previous engine in the cache.
+        *cached = None;
+        let mut config = Config::default();
+        config
+            .consume_fuel(true)
+            .wasm_memory64(false)
+            .wasm_custom_page_sizes(false);
+        let module = Module::new(&Engine::new(&config), module_bytes)
+            .map_err(|error| RuntimeError::InvalidModule(error.to_string()))?;
+        if module.imports().next().is_some() {
+            return Err(RuntimeError::ImportsNotAllowed);
+        }
+
+        *cached = Some((digest, module.clone()));
+        Ok(module)
+    }
+}
+
 pub fn invoke_json(
     module_bytes: &[u8],
     entry_export: &str,
@@ -72,19 +107,8 @@ pub fn invoke_json(
         return Err(RuntimeError::InputTooLarge);
     }
 
-    let mut config = Config::default();
-    // Keep the existing binary-only, 32-bit memory ABI across runtime upgrades.
-    config
-        .consume_fuel(true)
-        .wasm_memory64(false)
-        .wasm_custom_page_sizes(false);
-    let engine = Engine::new(&config);
-    let module = Module::new(&engine, module_bytes)
-        .map_err(|error| RuntimeError::InvalidModule(error.to_string()))?;
-    if module.imports().next().is_some() {
-        return Err(RuntimeError::ImportsNotAllowed);
-    }
-
+    let module = MODULE_CACHE.get(module_bytes)?;
+    let engine = module.engine();
     let limits = StoreLimitsBuilder::new()
         .memory_size(MAX_LINEAR_MEMORY_BYTES)
         .memories(1)
@@ -92,12 +116,12 @@ pub fn invoke_json(
         .instances(1)
         .trap_on_grow_failure(true)
         .build();
-    let mut store = Store::new(&engine, limits);
+    let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
     store
         .set_fuel(FUEL_LIMIT)
         .map_err(|error| RuntimeError::FuelSetupFailed(error.to_string()))?;
-    let linker = Linker::new(&engine);
+    let linker = Linker::new(engine);
     let instance = linker
         .instantiate(&mut store, &module)
         .and_then(|pre| pre.start(&mut store))
@@ -197,6 +221,51 @@ mod tests {
         let output =
             invoke_json(&echo_module(), DEFAULT_ENTRY_EXPORT, input).expect("invoke succeeds");
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn caches_exact_bytes_and_evicts_the_previous_engine() {
+        let cache = ModuleCache::default();
+        let first = echo_module();
+        let second = wat::parse_str(module_text("i64.const 0")).unwrap();
+        let initial = cache.get(&first).unwrap();
+        let reused = cache.get(&first).unwrap();
+        assert!(Engine::same(initial.engine(), reused.engine()));
+
+        let replacement = cache.get(&second).unwrap();
+        assert!(!Engine::same(initial.engine(), replacement.engine()));
+        let reloaded = cache.get(&first).unwrap();
+        assert!(!Engine::same(initial.engine(), reloaded.engine()));
+    }
+
+    #[test]
+    fn never_reuses_instance_state_with_the_prepared_module() {
+        let module = wat::parse_str(
+            module_text(
+                "local.get $ptr
+                 global.get $counter
+                 i32.const 1
+                 i32.add
+                 global.set $counter
+                 global.get $counter
+                 i32.store8
+                 local.get $ptr
+                 i64.extend_i32_u
+                 i64.const 32
+                 i64.shl
+                 i64.const 1
+                 i64.or",
+            )
+            .replace(
+                "(memory (export \"memory\") 1)",
+                "(memory (export \"memory\") 1) (global $counter (mut i32) (i32.const 0))",
+            ),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let output = invoke_json(&module, DEFAULT_ENTRY_EXPORT, b"{}").unwrap();
+            assert_eq!(output, [1]);
+        }
     }
 
     #[test]

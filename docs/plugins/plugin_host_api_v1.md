@@ -121,6 +121,25 @@ while ordinary observation, Stop and removal remain bound to the current
 installation. The host connection metadata marks saved access separately from assignment
 health. Runtime installation and Start use the existing installation lock.
 
+**Current VPS run** is recovery for a person using another Capsule. It uses
+the saved, pinned VPS address and explicit VPS owner authentication, not the
+Capsule's restricted connection key or a provider credential. It reads the
+current run through the same status command. There is no adoption, local
+fallback, initial-device dependency, or change to the original expiry. A
+confirmed Stop uses the existing full revocation path and must match the
+observed handoff and revision. Removing the initiating device's Hivra SSH
+key affects only that key; it does not stop the run or revoke provider keys.
+The owner password is not saved.
+
+A checked Start prepares the exact package and grant in an isolated,
+temporary workspace before stopping the service. Start preparation cannot
+dispatch provider requests. Setup preserves an existing checkpoint for the
+target Capsule even if it has no execution grant, and publishes the new
+binding only after adoption succeeds. A rejected candidate leaves the
+earlier assignment intact; no run history is added. A client requiring
+checked Start does not fall back to the older stop-before-check command.
+An older installed runtime must be explicitly updated before checked Start.
+
 When status or adoption addresses a replaced binding, the server returns that
 queried binding with `runner.state: replaced` and no workspace view. It does
 not evaluate, stop or expose the replacement's package, credentials, checkpoint
@@ -316,7 +335,7 @@ All requests have `kind`, a correlation `id` matching
 | --- | --- | --- | --- |
 | `api.describe` | none | none | `catalog`: operation descriptors |
 | `runtime.yield` | `workspace.continue` | none | correlation only; begins a fresh bounded invocation |
-| `http.request` | `network.http` and `credentials.use` when protected | `url`, `method`, optional string `body`, string-map `headers`, `credential`, `auth`, `max_response_bytes`, `response_json_paths` | `outcome`, HTTP `status`, bounded `headers`, raw `body` or selected `json`, or safe `error` |
+| `http.request` | `network.http` and `credentials.use` when protected | `url`, `method`, optional string `body`, string-map `headers`, `credential`, `auth`, `max_response_bytes`, `response_json_paths`, `background` | `outcome`, HTTP `status`, bounded `headers`, raw `body` or selected `json`, or safe `error` |
 | `runtime.wait` | `workspace.continue` | integer `milliseconds` from 0 to 60000 | correlation only after a bounded delay |
 | `storage.read` | `state.plugin.read_write` | `key` | string or null `value`, or size `error` |
 | `storage.write` | `state.plugin.read_write` | `key`, string `value` | `written` |
@@ -337,6 +356,14 @@ The package returns `state`, `context`, `view`, and zero or one `requests`. The 
 adds the request's `id` to the result and invokes its exact continuation.
 For packages declaring opaque storage, non-null state is persisted before dispatch. Without that capability state is transient and may be null; no workspace file is read or written. A private strategy may have internal
 semantic commands, but they never cross this public request boundary.
+
+A scheduled action can set `background: true` on a public GET with
+no body, headers, or credentials. The host checks the current grant and
+returns `outcome: pending` while the transport runs. A later cycle polls
+by submitting the same request parameters with a new correlation ID. It
+receives the bounded response once. A workspace has one in-flight read
+of this kind. Grant, package or executor replacement discards its result.
+Package state is written only on the normal serial continuation path.
 
 Example package output:
 
@@ -419,7 +446,10 @@ then saves the workspace before enabling the new grant under the existing
 leases. Failed preparation retains the previous plan. A queued wake for an old
 grant revision cannot start after replacement.
 Local Start schedules its first wake immediately. The
-configured interval separates subsequent completed cycles. Reopening a workspace
+configured interval separates subsequent completed cycles by default.
+Workflows may set `cadence: "fixed"` in the schedule to measure from the start
+of the previous cycle and skip elapsed intervals if it runs long. Cycles do
+not overlap. Reopening a workspace
 or restoring an existing scheduler retains the interval and does not add an
 extra immediate action. Merely connecting credentials without a schedule runs
 no cycle. Every wake uses the same package/grant-checked executor; service

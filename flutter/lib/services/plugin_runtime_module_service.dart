@@ -237,6 +237,33 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
   }
 
+  Future<Map<String, dynamic>> manageWorkspaceVps({
+    required WasmPluginRecord record,
+    required String password,
+    required VpsRunOperation operation,
+    required Map<String, dynamic>? observed,
+  }) async {
+    final owner = activeCapsuleRootHex();
+    final plugin = record.pluginId;
+    if (owner == null ||
+        plugin == null ||
+        !record.capabilities.contains('workspace.schedule')) {
+      throw StateError('Open an installed workspace first');
+    }
+    final connection = await _remote.connection(owner, plugin);
+    final installed = await registry.resolveRuntimeBinding(plugin);
+    if (connection == null || installed.packageId != record.id) {
+      throw StateError('Connect the VPS for this workspace first');
+    }
+    return _remote.manageCurrentRun(
+      connection,
+      password: password,
+      operation: operation,
+      observed: observed,
+      stillOwned: () => activeCapsuleRootHex() == owner,
+    );
+  }
+
   Future<void> useWorkspaceOnline(WasmPluginRecord record) async {
     final owner = activeCapsuleRootHex();
     if (owner == null) throw StateError('Open a Capsule first');
@@ -320,6 +347,56 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
 
   static const _updatedPackageStart =
       'Confirm a new Start on the assigned VPS to use the updated package';
+
+  // Prefill only the replacement's editable form. Opening it does not give
+  // the new package the previous grant, its credentials or any authority.
+  static Map _replacementField(Map field, Map ownerSettings) {
+    final value = ownerSettings[field['id']];
+    return switch ((field['type'], value)) {
+      ('text' || 'choice', String()) ||
+      ('integer', int()) ||
+      ('number', num()) => {...field, 'value': value},
+      _ => field,
+    };
+  }
+
+  Future<List<Map<String, dynamic>>> _confirmedFields(
+    WasmPluginRecord record,
+    Map settings,
+  ) async {
+    // Only the owner's Start supplies values. The package may supply captions
+    // without enabling its editing controls or inheriting execution access.
+    final labels = <String, String>{};
+    try {
+      final local = await super.runWorkspaceAction(
+        record: record,
+        action: 'open',
+        readOnly: true,
+      );
+      for (final field in local['fields'] as List) {
+        labels[field['id'] as String] = field['label'] as String;
+      }
+    } on Exception {
+      // The confirmed assignment remains readable without a local form.
+    } on StateError {
+      // An unavailable local presentation is not an unavailable VPS.
+    }
+    final result = <Map<String, dynamic>>[];
+    for (final id in {...labels.keys, ...settings.keys}) {
+      if (!settings.containsKey(id)) continue;
+      final label = (labels[id] ?? id.toString().replaceAll('_', ' '))
+          .replaceFirst(RegExp(r'^Draft\s+', caseSensitive: false), '');
+      result.add({
+        'id': id,
+        'label':
+            label.isEmpty
+                ? id
+                : '${label[0].toUpperCase()}${label.substring(1)}',
+        'value': settings[id],
+      });
+    }
+    return result;
+  }
 
   @override
   Future<Map<String, dynamic>> runWorkspaceAction({
@@ -424,8 +501,20 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       } else {
         view = Map<String, dynamic>.from(result!['view'] as Map);
       }
+      final confirmedFields =
+          opening &&
+                  unavailable == null &&
+                  !previousPackage &&
+                  result?['runner']?['state'] == 'running' &&
+                  result?['view']?['execution'] is Map &&
+                  (view['fields'] as List?)?.isEmpty == true &&
+                  grant['scope']?['action'] != null &&
+                  grant['settings'] is Map &&
+                  (grant['settings'] as Map).isNotEmpty
+              ? await _confirmedFields(record, grant['settings'] as Map)
+              : const [];
       Map? observation;
-      if (opening && unavailable == null) {
+      if (opening && (unavailable == null || previousPackage)) {
         final current = await super.readWorkspaceExecution(
           record,
           ownerCapsuleHex: owner,
@@ -441,12 +530,14 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
               'revision',
             ].every((key) => current?[key] == grant[key]) ||
             !mapEquals(
-              connection,
+              previousPackage ? c : connection,
               await _remote.connection(owner, record.pluginId!),
             )) {
           throw StateError('VPS assignment changed during observation');
         }
-        if (previousPackage) observation = result!['view'] as Map;
+        if (previousPackage && unavailable == null) {
+          observation = result!['view'] as Map;
+        }
       }
       if (activeCapsuleRootHex() != owner ||
           (await registry.resolveRuntimeBinding(record.pluginId!)).packageId !=
@@ -463,6 +554,14 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       return {
         ...view,
         if (previousPackage) ...{
+          if (grant['settings'] is Map &&
+              (view['actions'] as List).any(
+                (a) => a['host'] == 'workspace.start',
+              ))
+            'fields': [
+              for (final field in view['fields'] as List)
+                _replacementField(field as Map, grant['settings'] as Map),
+            ],
           if (observation != null)
             for (final key in [
               'summary',
@@ -501,6 +600,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           'port': connection?['port'],
           'saved': connection != null,
           'health': unavailable ?? result!['runner']['state'],
+          if (confirmedFields.isNotEmpty) 'confirmed_fields': confirmedFields,
           if (previousPackage) 'package_updated': true,
           if (revocationUnconfirmed) 'revocation_unconfirmed': true,
           'observation_error': result?['observation_error'],
