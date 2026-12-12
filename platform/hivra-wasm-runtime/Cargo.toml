@@ -6,6 +6,7 @@ license.workspace = true
 description = "Deterministic sandboxed WASM runtime for Hivra plugin ABI"
 
 [dependencies]
+sha2 = "0.10"
 wasmi = { version = "=0.41.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]

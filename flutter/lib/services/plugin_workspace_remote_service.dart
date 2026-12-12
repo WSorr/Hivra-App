@@ -14,6 +14,8 @@ import 'capsule_file_store.dart';
 import 'capsule_scoped_secret_vault.dart';
 import 'wasm_plugin_registry_service.dart';
 
+enum VpsRunOperation { view, stop, revokeDevice }
+
 /// Only authenticated transport and installation. Private workspace state and
 /// provider effects remain opaque and enter the existing workspace executor.
 class PluginWorkspaceRemoteService {
@@ -170,7 +172,7 @@ class PluginWorkspaceRemoteService {
     final sums = await rootBundle.loadString(
       'assets/workspace_runner/SHA256SUMS.txt',
     );
-    verifyDistribution(archive, sums);
+    final distribution = verifyDistribution(archive, sums);
     final previousKey = previous == null ? null : await _key(previous);
     final String pem;
     if (previousKey != null) {
@@ -256,21 +258,30 @@ class PluginWorkspaceRemoteService {
       if (!addressChanged) await saveConnection(c, newKey: newKey);
       final public =
           'ssh-ed25519 ${base64Encode(identity.toPublicKey().encode())} hivra-workspace-${c['executor_id']}';
-      final script = installationScript(
-        archive,
-        sha256.convert(archive).toString(),
-        public,
-        c['executor_id'] as String,
-        reinstall: reinstall,
-      );
-      final result = _json(
-        await _execute(
-          client,
-          'sh -s',
-          utf8.encode(script),
-          timeout: const Duration(minutes: 3),
-        ),
-      );
+      Future<Map<String, dynamic>> install({List<int>? upload}) async {
+        if (!stillOwned()) throw StateError('Capsule changed');
+        final script = _installationScript(
+          distribution.digest,
+          distribution.files,
+          public,
+          c['executor_id'] as String,
+          payload: upload,
+          reinstall: reinstall,
+        );
+        return _json(
+          await _execute(
+            client,
+            'sh -s',
+            utf8.encode(script),
+            timeout: const Duration(minutes: 3),
+          ),
+        );
+      }
+
+      var result = await install();
+      if (result['archive_required'] == true) {
+        result = await install(upload: archive);
+      }
       if (result['connected'] != true) {
         throw StateError('VPS connection was not acknowledged');
       }
@@ -352,9 +363,192 @@ class PluginWorkspaceRemoteService {
     );
     if (checkpoint != null) input['checkpoint'] = checkpoint;
     await authorize();
-    return _json(
-      await _exchange(c, 'setup', utf8.encode('${jsonEncode(input)}\n')),
+    final result = _json(
+      await _exchange(
+        c,
+        'setup-checked',
+        utf8.encode('${jsonEncode(input)}\n'),
+      ),
     );
+    if (result['error'] == 'start_rejected') {
+      throw StateError(
+        'The new assignment was not accepted. The existing VPS run was not replaced.',
+      );
+    }
+    return result;
+  }
+
+  /// Server-owner recovery is intentionally separate from the Capsule's
+  /// restricted SSH key. It neither adopts the run nor transfers its grant.
+  Future<Map<String, dynamic>> manageCurrentRun(
+    Map<String, dynamic> c, {
+    required String password,
+    required VpsRunOperation operation,
+    required Map<String, dynamic>? observed,
+    required bool Function() stillOwned,
+  }) async {
+    validateConnection(c, c['owner'] as String, c['plugin_id'] as String);
+    if (password.isEmpty || !stillOwned()) {
+      throw StateError('Confirm access to the saved VPS');
+    }
+    final socket = await SSHSocket.connect(
+      c['host'] as String,
+      c['port'] as int,
+      timeout: const Duration(seconds: 20),
+    );
+    final client = SSHClient(
+      socket,
+      username: 'root',
+      onPasswordRequest: () => stillOwned() ? password : null,
+      onVerifyHostKey:
+          (_, bytes) => stillOwned() && utf8.decode(bytes) == c['fingerprint'],
+    );
+    try {
+      await client.authenticated.timeout(const Duration(seconds: 30));
+      return await currentRunFromOwnerChannel(
+        c,
+        operation: operation,
+        observed: observed,
+        execute: (command, input) {
+          if (!stillOwned()) throw StateError('Capsule changed');
+          return _execute(client, command, input);
+        },
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  @visibleForTesting
+  static Future<Map<String, dynamic>> currentRunFromOwnerChannel(
+    Map<String, dynamic> c, {
+    required VpsRunOperation operation,
+    required Map<String, dynamic>? observed,
+    required Future<String> Function(String, List<int>) execute,
+  }) async {
+    const root = '/var/lib/hivra-workspace';
+    const binary = '/opt/hivra-workspace/current/bin/hivra-workspace-runner';
+    final binding = _json(
+      await execute(
+        'if [ -f $root/runner.json ] && [ ! -L $root/runner.json ]; '
+        'then cat $root/runner.json; else printf "{}"; fi',
+        const [],
+      ),
+    );
+    if (binding.isEmpty && operation == VpsRunOperation.view) {
+      return {'state': 'not_started'};
+    }
+    if (binding.length != 5 ||
+        binding['plugin_id'] != c['plugin_id'] ||
+        !['owner', 'executor_id', 'package_digest'].every(
+          (field) =>
+              binding[field] is String &&
+              RegExp(r'^[0-9a-f]{64}$').hasMatch(binding[field] as String),
+        ) ||
+        binding['package_id'] is! String ||
+        (binding['package_id'] as String).isEmpty) {
+      throw StateError('This VPS is not running the selected plugin');
+    }
+    Future<Map<String, dynamic>> run(Map<String, dynamic> action) async {
+      final response = _json(
+        await execute(
+          '$binary request $root',
+          utf8.encode('${jsonEncode({...binding, ...action})}\n'),
+        ),
+      );
+      final result = response['result'];
+      if (response['ok'] != true ||
+          result is! Map ||
+          result['binding'] is! Map ||
+          !mapEquals(binding, result['binding'] as Map) ||
+          result['runner']?['state'] != 'running' ||
+          result['observation_error'] != null) {
+        throw StateError(
+          'VPS run could not be verified. Refresh before retrying.',
+        );
+      }
+      return Map<String, dynamic>.from(result);
+    }
+
+    Map<String, dynamic> present(Map<String, dynamic> result) {
+      final view = result['view'] as Map?;
+      final e = view?['execution'] as Map?;
+      return {
+        'state': e?['running'] == true ? 'running' : 'idle',
+        'token': {
+          ...binding,
+          'started_at_ms': result['runner']['started_at_ms'],
+          'revision': e?['revision'],
+          'handoff_id': e?['handoff_id'],
+        },
+        'can_revoke_device': binding['executor_id'] != c['executor_id'],
+        'can_stop':
+            e?['running'] == true &&
+            e?['revision'] is int &&
+            e?['handoff_id'] is String,
+        'summary': view?['summary'],
+        'message': view?['message'],
+        'details': view?['details'],
+        'fields': view?['fields'],
+        'rows': view?['rows'],
+        'expires_at_ms': e?['expires_at_ms'],
+        'last_checked_at_ms': e?['last_checked_at_ms'],
+      };
+    }
+
+    final status = present(await run({'command': 'status'}));
+    if (operation == VpsRunOperation.view) return status;
+    final token = status['token'] as Map;
+    if (!mapEquals(token, observed?['token'] as Map?)) {
+      throw StateError(
+        'The VPS run changed. Refresh before applying this action.',
+      );
+    }
+    if (operation == VpsRunOperation.revokeDevice) {
+      if (status['can_revoke_device'] != true) {
+        throw StateError('This key belongs to the current Capsule');
+      }
+      final id = binding['executor_id'] as String;
+      final command = '''
+set -eu
+umask 077
+exec 9>/opt/hivra-workspace/install.lock
+flock -n 9
+keys=/root/.ssh/authorized_keys
+[ -f "\$keys" ] && [ ! -L "\$keys" ]
+next=\$(mktemp /root/.ssh/.hivra-revoke.XXXXXX)
+trap 'rm -f "\$next"' EXIT
+awk -v label='hivra-workspace-$id' '
+  !(index(\$0, "restrict,command=\\"/opt/hivra-workspace/control $id\\" ssh-ed25519 ") == 1 && \$NF == label)
+' "\$keys" >"\$next"
+if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
+''';
+      await execute(command, const []);
+      return {...status, 'can_revoke_device': false, 'device_revoked': true};
+    }
+    if (status['can_stop'] != true) {
+      throw StateError(
+        'This VPS does not expose a verified assignment to stop',
+      );
+    }
+    final stopped = present(
+      await run({
+        'command': 'execution',
+        'enabled': false,
+        'revoke': true,
+        'expires_at_ms': null,
+        'expected_revision': token['revision'],
+        'handoff_id': token['handoff_id'],
+        'scope': null,
+        'settings': <String, dynamic>{},
+      }),
+    );
+    if (stopped['state'] == 'running' || stopped['token']['revision'] == null) {
+      throw StateError(
+        'The VPS did not confirm Stop. Refresh before retrying.',
+      );
+    }
+    return stopped;
   }
 
   Future<Map<String, dynamic>> rememberBinding(
@@ -556,6 +750,11 @@ class PluginWorkspaceRemoteService {
         outputDone.future,
         errorsDone.future,
       ]).timeout(timeout);
+      if (command == 'setup-checked' && session.exitCode == 64) {
+        throw StateError(
+          'Update the VPS runtime to enable checked Start. The current run was not replaced.',
+        );
+      }
       if (session.exitCode != 0 ||
           stdout.length > 8 * 1024 * 1024 ||
           errorBytes > 8192) {
@@ -580,7 +779,10 @@ class PluginWorkspaceRemoteService {
     return Map<String, dynamic>.from(value);
   }
 
-  static void verifyDistribution(List<int> bytes, String sums) {
+  static ({String digest, Map<String, String> files}) verifyDistribution(
+    List<int> bytes,
+    String sums,
+  ) {
     final digest = sha256.convert(bytes).toString();
     if (bytes.isEmpty ||
         bytes.length > 16 * 1024 * 1024 ||
@@ -641,6 +843,13 @@ class PluginWorkspaceRemoteService {
         'Runner provenance does not match the supported protocol',
       );
     }
+    return (
+      digest: digest,
+      files: {
+        for (final entry in entries.files.where((e) => e.isFile))
+          entry.name: sha256.convert(entry.content as List<int>).toString(),
+      },
+    );
   }
 
   static String installationScript(
@@ -649,16 +858,39 @@ class PluginWorkspaceRemoteService {
     String publicKey,
     String executorId, {
     bool reinstall = false,
+    bool includeArchive = true,
+  }) {
+    final distribution = verifyDistribution(archive, '$digest  $_archive');
+    return _installationScript(
+      distribution.digest,
+      distribution.files,
+      publicKey,
+      executorId,
+      payload: includeArchive ? archive : null,
+      reinstall: reinstall,
+    );
+  }
+
+  static String _installationScript(
+    String digest,
+    Map<String, String> files,
+    String publicKey,
+    String executorId, {
+    required List<int>? payload,
+    required bool reinstall,
   }) {
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(executorId) ||
-        sha256.convert(archive).toString() != digest ||
         !RegExp(
           r'^ssh-ed25519 [A-Za-z0-9+/=]+ hivra-workspace-[0-9a-f]{64}$',
-        ).hasMatch(publicKey)) {
+        ).hasMatch(publicKey) ||
+        !publicKey.endsWith(' hivra-workspace-$executorId')) {
       throw StateError('Invalid installation input');
     }
     final keyLine =
         'restrict,command="/opt/hivra-workspace/control $executorId" $publicKey';
+    final hashes = files.entries
+        .map((file) => '${file.value}  ${file.key}')
+        .join('\n');
     return '''set -eu
 umask 077
 [ "\$(id -u)" = 0 ]
@@ -667,16 +899,42 @@ command -v systemctl >/dev/null
 command -v runuser >/dev/null
 base=/opt/hivra-workspace
 data=/var/lib/hivra-workspace
+unit=/etc/systemd/system/hivra-workspace-runner.service
 for path in "\$base" "\$data"; do [ ! -L "\$path" ]; done
 mkdir -p "\$base"
 chmod 755 "\$base"
 [ ! -L "\$base/current" ]
 exec 9>"\$base/install.lock"
 flock -n 9
-if [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -x "\$base/current/bin/hivra-workspace-runner" ]; then
+same_distribution() (
+  [ -d "\$1" ] && [ ! -L "\$1" ] || exit 1
+  cd "\$1" || exit 1
+  [ -d ./bin ] && [ ! -L ./bin ] || exit 1
+  for file in ${files.keys.join(' ')}; do
+    [ -f "\$file" ] && [ ! -L "\$file" ] || exit 1
+  done
+  sha256sum -c - >/dev/null 2>&1 <<'HIVRA_HASHES'
+$hashes
+HIVRA_HASHES
+)
+if [ -x "\$base/current/bin/hivra-workspace-runner" ] &&
+   [ -x "\$base/control" ] && [ ! -L "\$base/control" ] &&
+   [ -f "\$unit" ] && [ ! -L "\$unit" ] &&
+   cmp -s "\$unit" "\$base/current/hivra-workspace-runner.service" &&
+   same_distribution "\$base/current"; then
+  # Prune only a byte-identical rollback with the canonical file layout.
+  if same_distribution "\$base/previous" &&
+     [ "\$(find "\$base/previous" -mindepth 1 -print | wc -l)" -eq ${files.length + 1} ]; then
+    rm -rf "\$base/previous"
+  fi
+elif [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -x "\$base/current/bin/hivra-workspace-runner" ]; then
   # A normal Connect cannot repair a missing binary beneath a retained binding.
   # The explicit runtime update owns that operation.
   [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -f "\$data/runner.json" ]
+  if [ "${payload == null ? 0 : 1}" = 0 ]; then
+    printf '%s\\n' '{"archive_required":true}'
+    exit 0
+  fi
 id hivra-workspace >/dev/null 2>&1 || useradd --system --home-dir "\$data" --shell /usr/sbin/nologin hivra-workspace
 install -d -m 700 -o hivra-workspace -g hivra-workspace "\$data"
 [ ! -L "\$base/staging" ] && [ ! -L "\$base/current" ] && [ ! -L "\$base/previous" ]
@@ -689,7 +947,7 @@ rollback() {
     systemctl stop hivra-workspace-runner.service 2>/dev/null || true
     rm -rf /opt/hivra-workspace/current
     mv /opt/hivra-workspace/previous /opt/hivra-workspace/current
-    install -m 644 /opt/hivra-workspace/current/hivra-workspace-runner.service /etc/systemd/system/hivra-workspace-runner.service
+    install -m 644 /opt/hivra-workspace/current/hivra-workspace-runner.service "\$unit"
     systemctl daemon-reload
     systemctl start hivra-workspace-runner.service || true
   fi
@@ -698,7 +956,7 @@ rollback() {
 }
 trap rollback EXIT
 base64 -d >"\$base/staging/runner.tar.gz" <<'HIVRA_ARCHIVE'
-${base64Encode(archive)}
+${payload == null ? '' : base64Encode(payload)}
 HIVRA_ARCHIVE
 printf '%s  %s\\n' '$digest' "\$base/staging/runner.tar.gz" | sha256sum -c - >/dev/null
 tar -xzf "\$base/staging/runner.tar.gz" -C "\$base/staging" --no-same-owner
@@ -711,7 +969,7 @@ rm -rf "\$base/previous"
 if [ -d "\$base/current" ]; then mv "\$base/current" "\$base/previous"; fi
 mv "\$base/staging" "\$base/current"
 switched=1
-install -m 644 "\$base/current/hivra-workspace-runner.service" /etc/systemd/system/hivra-workspace-runner.service
+install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
 cat >"\$base/control" <<'HIVRA_CONTROL'
 #!/bin/sh
 set -eu
@@ -720,7 +978,7 @@ umask 077
 case "\$1" in *[!0-9a-f]*|'') exit 64 ;; esac
 [ "\${#1}" = 64 ]
 case "\${SSH_ORIGINAL_COMMAND:-}" in
-  setup|uninstall)
+  setup|setup-checked|uninstall)
     exec 9>/opt/hivra-workspace/install.lock
     flock -n 9
     ;;
@@ -742,10 +1000,24 @@ fi
 case "\${SSH_ORIGINAL_COMMAND:-}" in
   request)
     exec runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" /opt/hivra-workspace/current/bin/hivra-workspace-runner request /var/lib/hivra-workspace ;;
-  setup)
+  setup|setup-checked)
+    umask 077
+    data=/var/lib/hivra-workspace
+    binary=/opt/hivra-workspace/current/bin/hivra-workspace-runner
+    payload=/opt/hivra-workspace/.start.payload
+    [ ! -L "\$payload" ]
+    rm -f "\$payload"
+    restart=0
+    trap 'rm -f "\$payload"; if [ "\$restart" = 1 ] && [ -f "\$data/runner.json" ]; then systemctl start hivra-workspace-runner.service; fi' EXIT
+    head -c 8388609 >"\$payload"
+    [ "\$(wc -c <"\$payload")" -le 8388608 ]
+    if ! runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" "\$binary" check-setup "\$data" <"\$payload" >/dev/null; then
+      printf '%s\n' '{"error":"start_rejected"}'
+      exit 0
+    fi
     systemctl stop hivra-workspace-runner.service
-    trap 'systemctl start hivra-workspace-runner.service' EXIT
-    runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" /opt/hivra-workspace/current/bin/hivra-workspace-runner setup /var/lib/hivra-workspace
+    restart=1
+    runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" "\$binary" setup "\$data" <"\$payload"
     ;;
   uninstall)
     grep -Fq '"executor_id":"'"\$1"'"' /var/lib/hivra-workspace/runner.json
@@ -771,13 +1043,16 @@ fi
 [ ! -L /root/.ssh ]
 install -d -m 700 /root/.ssh
 [ ! -L /root/.ssh/authorized_keys ]
-touch /root/.ssh/authorized_keys
-chmod 600 /root/.ssh/authorized_keys
 [ ! -L /root/.ssh/authorized_keys.hivra.next ]
-awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
-printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
-chmod 600 /root/.ssh/authorized_keys.hivra.next
-mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
+if [ ! -f /root/.ssh/authorized_keys ] ||
+   ! awk -v expected='$keyLine' -v marker='hivra-workspace-$executorId' '\$NF == marker { count++; exact = (\$0 == expected) } END { exit !(count == 1 && exact) }' /root/.ssh/authorized_keys; then
+  touch /root/.ssh/authorized_keys
+  awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
+  printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
+  chmod 600 /root/.ssh/authorized_keys.hivra.next
+  mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
+fi
+chmod 600 /root/.ssh/authorized_keys
 printf '%s\\n' '{"connected":true}'
 ''';
   }

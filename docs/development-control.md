@@ -198,12 +198,13 @@ branch state; published artifacts and their signoff belong to
 
 ## Selected Product Outcome
 
-Connect to a VPS without replacing its current assignment, and reopen a
-superseded workspace with its own saved settings and a usable new Start.
-The owner retains the saved SSH connection, package checkpoint and original
-permission terms when another device or Capsule starts on the same server.
-The current MNT workflow on the owner's VPS is outside this repair's mutations.
-The implemented contract belongs to [Plugin Host API](plugins/plugin_host_api_v1.md).
+Continue a 24-hour VPS run after the initiating device is offline. The owner
+can inspect and stop the actual run from another configured Capsule and can
+explicitly Start a replacement there, including a Capsule with retained
+workspace state but no execution grant. A rejected Start leaves the previous
+assignment intact. Prior service orders are not canceled or adopted by Hivra.
+The working VPS and live accounts are outside this repair's tests. The
+implemented contract belongs to [Plugin Host API](plugins/plugin_host_api_v1.md).
 
 Connection, assignment and service health are separate observations. Connect
 prepares SSH access and bootstraps a missing native runtime; it does not install
@@ -211,8 +212,10 @@ a package, transfer exchange credentials, stop a current process or alter its
 binding/grant. The existing explicit runtime-update action remains separate
 and retains the current assignment's data and permission terms. Only an
 explicit owner Start enters the existing setup/adoption path to replace the
-managed package and assignment. There is one replacement owner, with Connect's
-second entry removed; no command, service, state file or persistent schema is added.
+managed package and assignment. There is one replacement owner. The VPS
+checks the candidate before service replacement; recovery uses the same
+status and Stop commands through owner-authenticated SSH. No service,
+persistent schema, or history archive is added.
 
 After replacement, a prior connection can observe only that its own binding
 is no longer current. It cannot obtain the replacement's view, keys, state or

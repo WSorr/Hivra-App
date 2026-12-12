@@ -57,9 +57,12 @@ is recovery work and cannot roll back or invalidate the committed record.
   the existing authenticated status request. A failed read shows stale data.
   A confirmed replacement has its own status and exposes no cycle results from
   the new assignment.
-  The installed package supplies the configuration for the next Start. The
-  owner can confirm that Start with the installed version's access on the
-  assigned VPS, using the existing replacement path.
+  The installed package declares the next Start form. When replacing a VPS
+  assignment, compatible fields start with the owner's last confirmed settings
+  for this Capsule, even if the previous VPS is offline. New or incompatible
+  fields keep the new package's defaults. These are editable values, not a
+  transfer of access or execution authority: only the owner's confirmed Start
+  applies them to the replacement.
 
 ## Remove
 
