@@ -237,6 +237,33 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
   }
 
+  Future<Map<String, dynamic>> manageWorkspaceVps({
+    required WasmPluginRecord record,
+    required String password,
+    required VpsRunOperation operation,
+    required Map<String, dynamic>? observed,
+  }) async {
+    final owner = activeCapsuleRootHex();
+    final plugin = record.pluginId;
+    if (owner == null ||
+        plugin == null ||
+        !record.capabilities.contains('workspace.schedule')) {
+      throw StateError('Open an installed workspace first');
+    }
+    final connection = await _remote.connection(owner, plugin);
+    final installed = await registry.resolveRuntimeBinding(plugin);
+    if (connection == null || installed.packageId != record.id) {
+      throw StateError('Connect the VPS for this workspace first');
+    }
+    return _remote.manageCurrentRun(
+      connection,
+      password: password,
+      operation: operation,
+      observed: observed,
+      stillOwned: () => activeCapsuleRootHex() == owner,
+    );
+  }
+
   Future<void> useWorkspaceOnline(WasmPluginRecord record) async {
     final owner = activeCapsuleRootHex();
     if (owner == null) throw StateError('Open a Capsule first');

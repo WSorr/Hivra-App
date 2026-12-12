@@ -19,9 +19,10 @@ import 'package:hivra_app/services/wasm_plugin_runtime_service.dart';
 // This is host composition, not a second strategy or trading lifecycle.
 // SSH transports requests to the private socket; no public listener is opened.
 Future<void> main(List<String> args) async {
-  if (args.length != 2 || !['serve', 'request', 'setup'].contains(args[0])) {
+  if (args.length != 2 ||
+      !['serve', 'request', 'setup', 'check-setup'].contains(args[0])) {
     stderr.writeln(
-      'Usage: hivra-workspace-runner <serve|request|setup> <data-root>',
+      'Usage: hivra-workspace-runner <serve|request|setup|check-setup> <data-root>',
     );
     exitCode = 64;
     return;
@@ -38,12 +39,16 @@ Future<void> main(List<String> args) async {
       if (result['ok'] != true) exitCode = 1;
       return;
     }
-    if (args[0] == 'setup') {
+    if (args[0] == 'setup' || args[0] == 'check-setup') {
       phase = 'setup_input';
       final input = await _readMessage(stdin);
       _verifyTransportIdentity(input);
       phase = 'setup_installation';
-      final result = await WorkspaceRunner.setup(root, input);
+      final result = await WorkspaceRunner.setup(
+        root,
+        input,
+        checkOnly: args[0] == 'check-setup',
+      );
       stdout.writeln(jsonEncode(result));
       return;
     }
@@ -190,8 +195,9 @@ class WorkspaceRunner {
   /// uses the same grant/adoption owner after ending the previous installation.
   static Future<Map<String, dynamic>> setup(
     Directory root,
-    Map<String, dynamic> input,
-  ) async {
+    Map<String, dynamic> input, {
+    bool checkOnly = false,
+  }) async {
     if (!root.isAbsolute ||
         input.length != (input.containsKey('checkpoint') ? 7 : 6) ||
         !input.keys.toSet().containsAll(const {
@@ -231,6 +237,192 @@ class WorkspaceRunner {
             utf8.encode(jsonEncode(credentials)).length > 8192)) {
       throw const FormatException('Invalid protected credential record');
     }
+    final lock = checkOnly ? null : await _acquireRunnerLease(root);
+    try {
+      final stage = await Directory.systemTemp.createTemp('hivra-setup-');
+      try {
+        final before = await _setupFiles(root, input);
+        for (final entry in before.entries) {
+          if (entry.value != null) {
+            await _writeSetupFile(stage, entry.key, entry.value);
+          }
+        }
+        final binding = await _applySetup(stage, input, package);
+        if (!checkOnly) {
+          final after = await _setupFiles(
+            stage,
+            input,
+            retain: before.keys.toSet(),
+          );
+          await _publishSetup(root, before, after);
+        }
+        return binding;
+      } finally {
+        await stage.delete(recursive: true);
+      }
+    } finally {
+      if (lock != null) {
+        await lock.$2.close();
+        _ownedRoots.remove(lock.$1);
+      }
+    }
+  }
+
+  // Only files owned by this setup are staged. This is not a copy of the
+  // Capsule, a second scheduler, or an archive of earlier assignments.
+  static Future<Map<String, List<int>?>> _setupFiles(
+    Directory root,
+    Map<String, dynamic> input, {
+    Set<String> retain = const {},
+  }) async {
+    final files = <String, List<int>?>{};
+    Future<void> read(String path, int limit) async {
+      var parent = root.path;
+      final segments = path.split('/');
+      for (final name in segments.take(segments.length - 1)) {
+        parent = '$parent/$name';
+        final kind = await FileSystemEntity.type(parent, followLinks: false);
+        if (kind == FileSystemEntityType.notFound) {
+          files[path] = null;
+          return;
+        }
+        if (kind != FileSystemEntityType.directory) {
+          throw StateError('Setup directory is not private state');
+        }
+      }
+      final file = File('${root.path}/$path');
+      final kind = await FileSystemEntity.type(file.path, followLinks: false);
+      if (kind == FileSystemEntityType.notFound) {
+        files[path] = null;
+        return;
+      }
+      if (kind != FileSystemEntityType.file ||
+          ((path == 'runner.json' || path == 'credentials.json') &&
+              (await file.stat()).mode & 0x3f != 0) ||
+          await file.length() > limit) {
+        throw StateError('Invalid setup file');
+      }
+      final bytes = await file.readAsBytes();
+      if (bytes.length > limit) throw StateError('Setup file exceeds bound');
+      files[path] = bytes;
+    }
+
+    await read('runner.json', 8192);
+    await read('credentials.json', 8192);
+    await read('Plugins/registry.json', 65536);
+    final priorBytes = files['runner.json'];
+    final prior =
+        priorBytes == null ? null : jsonDecode(utf8.decode(priorBytes));
+    final registryBytes = files['Plugins/registry.json'];
+    final records =
+        registryBytes == null
+            ? const []
+            : jsonDecode(utf8.decode(registryBytes));
+    if (records is! List || records.length > 1) {
+      throw StateError('One workspace per installation');
+    }
+    for (final record in records) {
+      final name = record['storedFileName'];
+      if (name is! String ||
+          !RegExp(r'^[A-Za-z0-9._-]+\.zip$').hasMatch(name)) {
+        throw StateError('Invalid installed workspace package name');
+      }
+      await read('Plugins/$name', 4 * 1024 * 1024);
+    }
+    final owners = <String>{
+      '${input['owner']}/${input['plugin_id']}',
+      if (prior != null) '${prior['owner']}/${prior['plugin_id']}',
+    };
+    for (final owner in owners) {
+      if (!RegExp(r'^[a-f0-9]{64}/[a-z][a-z0-9._-]{0,127}$').hasMatch(owner)) {
+        throw StateError('Invalid setup owner');
+      }
+      final parts = owner.split('/');
+      final dir = 'capsules/${parts[0]}/plugin_state/${parts[1]}';
+      await read('$dir/workspace.v1.json', 1024 * 1024);
+      await read('$dir/workspace-execution.v1.json', 8192);
+      await read('$dir/external_effects.v1.json', 8 * 1024 * 1024);
+    }
+    // The superseded package or Capsule may no longer be under the staged
+    // binding, but its final control and unresolved evidence still belong here.
+    for (final path in retain.difference(files.keys.toSet())) {
+      await read(path, 8 * 1024 * 1024);
+    }
+    return files;
+  }
+
+  static Future<void> _writeSetupFile(
+    Directory root,
+    String path,
+    List<int>? bytes,
+  ) async {
+    final file = File('${root.path}/$path');
+    if (bytes == null) {
+      if (await file.exists()) await file.delete();
+    } else if (path == 'runner.json' || path == 'credentials.json') {
+      await _writePrivateJson(
+        file,
+        Map<String, dynamic>.from(jsonDecode(utf8.decode(bytes)) as Map),
+      );
+    } else {
+      await const AtomicFileWriteService().writeBytes(file, bytes);
+    }
+  }
+
+  static Future<void> _publishSetup(
+    Directory root,
+    Map<String, List<int>?> before,
+    Map<String, List<int>?> after,
+  ) async {
+    bool changed(String path) {
+      final old = before[path];
+      final next = after[path];
+      return old == null || next == null
+          ? old != next
+          : sha256.convert(old) != sha256.convert(next);
+    }
+
+    final obsolete =
+        after.keys
+            .where(
+              (path) =>
+                  path.startsWith('Plugins/') &&
+                  path.endsWith('.zip') &&
+                  after[path] == null,
+            )
+            .toSet();
+    final keys = [
+      ...after.keys.where(
+        (path) => path.endsWith('.zip') && !obsolete.contains(path),
+      ),
+      ...after.keys.where(
+        (path) => !path.endsWith('.zip') && path != 'runner.json',
+      ),
+      'runner.json',
+    ];
+    final applied = <String>[];
+    try {
+      for (final path in keys.where(changed)) {
+        applied.add(path);
+        await _writeSetupFile(root, path, after[path]);
+      }
+    } catch (_) {
+      for (final path in applied.reversed) {
+        await _writeSetupFile(root, path, before[path]);
+      }
+      rethrow;
+    }
+    for (final path in obsolete.where(changed)) {
+      await _writeSetupFile(root, path, null);
+    }
+  }
+
+  static Future<Map<String, dynamic>> _applySetup(
+    Directory root,
+    Map<String, dynamic> input,
+    List<int> package,
+  ) async {
+    final credentials = input['credentials'];
     final (ownedRoot, lease) = await _acquireRunnerLease(root);
     File? incoming;
     try {
@@ -396,17 +588,19 @@ class WorkspaceRunner {
           input['plugin_id'] as String,
           'workspace-execution.v1.json',
         );
-        final stopped = Map<String, dynamic>.from(jsonDecode(raw!) as Map);
-        await files.writePluginState(
-          capsule,
-          input['plugin_id'] as String,
-          'workspace-execution.v1.json',
-          jsonEncode({
-            ...stopped,
-            'package_id': record.id,
-            'package_digest': input['package_digest'],
-          }),
-        );
+        if (raw != null) {
+          final stopped = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+          await files.writePluginState(
+            capsule,
+            input['plugin_id'] as String,
+            'workspace-execution.v1.json',
+            jsonEncode({
+              ...stopped,
+              'package_id': record.id,
+              'package_digest': input['package_digest'],
+            }),
+          );
+        }
       }
       await _writePrivateJson(configFile, binding);
       if (checkpoint != null) {

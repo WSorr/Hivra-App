@@ -33,6 +33,247 @@ import 'package:hivra_app/services/wasm_plugin_source_catalog_service.dart';
 import '../bin/plugin_workspace_runner.dart';
 
 void main() {
+  test('owner recovery removes only the initiating Hivra SSH key', () async {
+    final home = await Directory.systemTemp.createTemp('hivra-revoke-key-');
+    addTearDown(() => home.delete(recursive: true));
+    final oldId = 'c' * 64;
+    final newId = 'd' * 64;
+    final keys = File('${home.path}/authorized_keys');
+    final removed =
+        'restrict,command="/opt/hivra-workspace/control $oldId" '
+        'ssh-ed25519 to-remove hivra-workspace-$oldId\n';
+    final retained =
+        'ssh-ed25519 other-admin-key hivra-workspace-$oldId\n'
+        'restrict,command="/opt/hivra-workspace/control $newId" '
+        'ssh-ed25519 keep-phone hivra-workspace-$newId\n';
+    await keys.writeAsString(removed + retained);
+    final flock = File('${home.path}/flock');
+    await flock.writeAsString('#!/bin/sh\nexit 0\n');
+    expect((await Process.run('chmod', ['700', flock.path])).exitCode, 0);
+    final binding = {
+      'owner': 'a' * 64,
+      'plugin_id': 'example.workspace',
+      'package_id': 'active-package',
+      'package_digest': 'b' * 64,
+      'executor_id': oldId,
+    };
+    var statusCalls = 0;
+    Future<Map<String, dynamic>> apply(
+      VpsRunOperation operation, [
+      Map<String, dynamic>? observed,
+    ]) => PluginWorkspaceRemoteService.currentRunFromOwnerChannel(
+      {'plugin_id': 'example.workspace', 'executor_id': newId},
+      operation: operation,
+      observed: observed,
+      execute: (command, input) async {
+        if (input.isNotEmpty) {
+          expect((jsonDecode(utf8.decode(input)) as Map)['command'], 'status');
+          statusCalls++;
+          return jsonEncode({
+            'ok': true,
+            'result': {
+              'binding': binding,
+              'runner': {'state': 'running', 'started_at_ms': 100},
+              'view': {
+                'execution': {'running': true, 'revision': 1},
+              },
+            },
+          });
+        }
+        if (!command.contains('authorized_keys')) return jsonEncode(binding);
+        final local = command
+            .replaceAll('/root/.ssh', home.path)
+            .replaceAll(
+              '/opt/hivra-workspace/install.lock',
+              '${home.path}/lock',
+            );
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', local],
+          environment: {'PATH': '${home.path}:${Platform.environment['PATH']}'},
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return result.stdout as String;
+      },
+    );
+    final state = await apply(VpsRunOperation.view);
+    expect(await keys.readAsString(), removed + retained);
+    final observed = await apply(VpsRunOperation.revokeDevice, state);
+    expect(await keys.readAsString(), retained);
+    expect(observed['state'], 'running');
+    expect(observed['device_revoked'], isTrue);
+    expect(statusCalls, 2);
+  });
+
+  test(
+    'another Capsule can inspect and stop only the verified VPS run',
+    () async {
+      final source = await Fixture.create();
+      addTearDown(source.close);
+      final server = await Fixture.create();
+      addTearDown(server.close);
+      final local = source.runtime();
+      await source.enable();
+      final checkpoint = await local.releaseWorkspaceToVps(
+        source.registry.record,
+        executorId: 'e' * 64,
+      );
+      final runtime = server.runtime(
+        executionHost: 'vps',
+        executionIdentity: 'e' * 64,
+      );
+      final record = server.registry.record;
+      await runtime.adoptWorkspaceFromLocal(
+        record: record,
+        checkpoint: checkpoint,
+      );
+      final binding = {
+        'owner': server.owner,
+        'plugin_id': record.pluginId,
+        'package_id': record.id,
+        'package_digest': server.registry.digest,
+        'executor_id': 'e' * 64,
+      };
+      final ownerChannel = WorkspaceRunner(
+        root: server.home,
+        runtime: runtime,
+        registry: server.registry,
+        binding: binding,
+      );
+      final normal = await ownerChannel.dispatch({
+        ...binding,
+        'owner': 'f' * 64,
+        'executor_id': 'f' * 64,
+        'command': 'status',
+      });
+      expect(normal['view'], isNull);
+      final before = await runtime.readWorkspaceExecution(record);
+      final calls = <String>[];
+      final control = {
+        'plugin_id': record.pluginId,
+        'owner': 'f' * 64,
+        'executor_id': 'f' * 64,
+      };
+      Future<Map<String, dynamic>> operation(
+        VpsRunOperation action, [
+        Map<String, dynamic>? observed,
+      ]) => PluginWorkspaceRemoteService.currentRunFromOwnerChannel(
+        control,
+        operation: action,
+        observed: observed,
+        execute: (_, bytes) async {
+          if (bytes.isEmpty) return jsonEncode(binding);
+          final request =
+              jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+          calls.add(request['command'] as String);
+          return jsonEncode({
+            'ok': true,
+            'result': await ownerChannel.dispatch(request),
+          });
+        },
+      );
+      final observed = await operation(VpsRunOperation.view);
+      expect(calls, ['status']);
+      expect(observed['state'], 'running');
+      expect(observed['expires_at_ms'], before!['expires_at_ms']);
+      expect(await runtime.readWorkspaceExecution(record), before);
+      expect(server.sends, 0);
+
+      await expectLater(
+        operation(VpsRunOperation.stop, {
+          ...observed,
+          'token': {...observed['token'] as Map, 'revision': -1},
+        }),
+        throwsStateError,
+      );
+      expect(calls, ['status', 'status']);
+      final stopped = await operation(VpsRunOperation.stop, observed);
+      expect(calls, ['status', 'status', 'status', 'execution']);
+      expect(stopped['state'], 'idle');
+      final grant = await runtime.readWorkspaceExecution(record);
+      expect(grant?['revoked'], isTrue);
+      expect(grant?['expires_at_ms'], before['expires_at_ms']);
+      expect(server.sends, 0);
+    },
+  );
+
+  testWidgets('a saved phone capsule opens the current VPS run without Start', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(410, 840));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final serverCalls = <VpsRunOperation>[];
+    final clientCalls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          useOnline: () async {},
+          connectVps:
+              ({
+                required host,
+                required port,
+                required password,
+                required trustPeer,
+                reinstall = false,
+              }) async => fail('Viewing a run must not reconnect or install'),
+          manageVps: (password, action, observed) async {
+            expect(password, 'test-owner-password');
+            serverCalls.add(action);
+            if (action == VpsRunOperation.stop) {
+              expect(observed?['summary'], 'ALGO-USDT / 1H / 3 USDT');
+              return {'state': 'idle'};
+            }
+            return {
+              'state': 'running',
+              'summary': 'ALGO-USDT / 1H / 3 USDT',
+              'expires_at_ms': 1797177600000,
+              'last_checked_at_ms': 1797141600000,
+              'can_stop': true,
+            };
+          },
+          runWorkspaceAction: (action, _) async {
+            clientCalls.add(action);
+            return {
+              ...presentation(),
+              'host_connection': {
+                'target': 'local',
+                'selected': true,
+                'saved': true,
+                'host': 'isolated.example',
+              },
+            };
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final button = find.byKey(const ValueKey('workspace-current-vps-run'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('vps-current-run-password')),
+      'test-owner-password',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Show run'));
+    await tester.pumpAndSettle();
+    expect(find.text('ALGO-USDT / 1H / 3 USDT'), findsOneWidget);
+    expect(find.textContaining('Permission until'), findsOneWidget);
+    expect(find.textContaining('Last cycle:'), findsOneWidget);
+    expect(serverCalls, [VpsRunOperation.view]);
+    expect(clientCalls, ['open']);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
+    await tester.pumpAndSettle();
+    expect(serverCalls, [VpsRunOperation.view]);
+    await tester.tap(find.widgetWithText(FilledButton, 'Stop automation'));
+    await tester.pumpAndSettle();
+    expect(find.text('No active VPS run'), findsOneWidget);
+    expect(serverCalls, [VpsRunOperation.view, VpsRunOperation.stop]);
+    expect(clientCalls, ['open']);
+  });
+
   for (final error in [
     const FormatException('PRIVATE_REGISTRY_CONTENT'),
     const FileSystemException('PRIVATE_REGISTRY_PATH'),
@@ -392,7 +633,7 @@ void main() {
             );
             final operation = command == 'request' ? body['command'] : command;
             calls.add(operation as String);
-            expect(operation, isIn(['status', 'setup', 'adopt']));
+            expect(operation, isIn(['status', 'setup-checked', 'adopt']));
             if (oldRunnerReachable) {
               expect(operation, 'status');
               expect(body['owner'], f.owner);
@@ -439,7 +680,7 @@ void main() {
               expect(reply['result']['runner']['state'], 'not_started');
               return jsonEncode(reply);
             }
-            if (operation == 'setup') {
+            if (operation == 'setup-checked') {
               expect(body['package_digest'], newDigest);
               expect(body['checkpoint']['execution']['settings'], newSettings);
               expect(
@@ -709,7 +950,7 @@ void main() {
         calls.clear();
         reachable = true;
         await expectLater(confirmStart(), throwsA(isA<SocketException>()));
-        expect(calls, ['status', 'setup']);
+        expect(calls, ['status', 'setup-checked']);
         expect(await readState(connectionFile), before[2]);
         final firstHandoff = runnerGrant!['handoff_id'];
         calls.clear();
@@ -766,7 +1007,9 @@ void main() {
           expectedRevision: started['execution']['revision'] as int,
         );
         expect(second['execution']['running'], isTrue);
-        expect(calls.where((operation) => operation != 'status'), ['setup']);
+        expect(calls.where((operation) => operation != 'status'), [
+          'setup-checked',
+        ]);
         expect(runnerGrant!['handoff_id'], isNot(firstHandoff));
         expect(runnerGrant!['settings'], newSettings);
         if (fixtures != null) {
@@ -2655,6 +2898,28 @@ void main() {
             expect(serviceCalls, isNot(contains('stop ')));
             expect(File('$data/runner.json').existsSync(), isFalse);
             expect(File('$data/credentials.json').existsSync(), isFalse);
+            // The fake check-setup command fails. Even this early rejection
+            // must not call Stop or leave the request contents on disk.
+            final rejected = await Process.run(
+              '$base/control',
+              ['f' * 64],
+              environment: {
+                'PATH': '${commands.path}:${Platform.environment['PATH']}',
+                'SSH_ORIGINAL_COMMAND': 'setup-checked',
+                'HIVRA_TEST_CONTROL_LOG': calls.path,
+              },
+            );
+            expect(rejected.exitCode, 0, reason: '${rejected.stderr}');
+            expect(jsonDecode(rejected.stdout as String), {
+              'error': 'start_rejected',
+            });
+            expect(await calls.readAsString(), serviceCalls);
+            expect(
+              await Directory(base).list().any(
+                (file) => file.uri.pathSegments.last.startsWith('.start.'),
+              ),
+              isFalse,
+            );
           } else {
             expect(
               serviceCalls,
@@ -3226,7 +3491,7 @@ void main() {
               calls.add(
                 command == 'request' ? body['command'] as String : command,
               );
-              if (command == 'setup') {
+              if (command == 'setup-checked') {
                 expect(body['checkpoint']['execution']['settings'], {
                   'selection': 'new-choice',
                 });
@@ -3326,7 +3591,7 @@ void main() {
           } else {
             final view = await operation;
             expect(view['host_connection']['target'], 'vps');
-            expect(calls.first, 'setup');
+            expect(calls.first, 'setup-checked');
             expect(calls, isNot(contains('action')));
             expect(calls, isNot(contains('execution')));
           }

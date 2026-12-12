@@ -420,11 +420,11 @@ class PluginWorkspaceRuntime {
     }
 
     var output = await invoke(action);
-    if (saveStart != null) {
+    if (saveStart != null || preparingStart) {
       if ((output['requests'] as List).isNotEmpty) {
         throw StateError('Start may only prepare the scheduled workflow');
       }
-      await saveStart(currentView!, persistent ? state : null);
+      await saveStart?.call(currentView!, persistent ? state : null);
       return currentView!;
     }
     for (var steps = 0; steps < 512; steps++) {
@@ -1206,6 +1206,19 @@ class PluginWorkspaceRuntime {
               'workspace.v1.json',
             ) !=
             null;
+        if (previous == null &&
+            preserveWorkspace &&
+            checkpoint['effects'] != null &&
+            await _fileStore.readPluginState(
+                  directory,
+                  record.pluginId!,
+                  'external_effects.v1.json',
+                ) !=
+                checkpoint['effects']) {
+          throw StateError(
+            'Retained workspace has different delivery evidence',
+          );
+        }
         await _fileStore.restorePluginCheckpoint(directory, record.pluginId!, {
           if (checkpoint['workspace'] != null && !preserveWorkspace)
             'workspace.v1.json': checkpoint['workspace'] as String,
@@ -1216,7 +1229,7 @@ class PluginWorkspaceRuntime {
             'package_id': record.id,
             'handoff_digest': digest,
           }),
-        }, replaceSealed: previous != null);
+        }, replaceSealed: previous != null || preserveWorkspace);
         newlyAdopted = true;
         return true;
       }, authorityOnly: true),
@@ -1613,6 +1626,8 @@ class PluginWorkspaceRuntime {
     'credentials': control['credentials'] ?? const {},
     'revoked': control['revoked'] == true,
     'revision': control['revision'],
+    if (executionHost == 'vps' && control['handoff_id'] is String)
+      'handoff_id': control['handoff_id'],
     'expires_at_ms': control['expires_at_ms'],
     'last_checked_at_ms': observation?['last_checked_at_ms'],
     'last_result': observation?['last_result'],

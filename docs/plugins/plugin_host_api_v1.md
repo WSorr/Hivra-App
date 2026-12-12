@@ -121,6 +121,25 @@ while ordinary observation, Stop and removal remain bound to the current
 installation. The host connection metadata marks saved access separately from assignment
 health. Runtime installation and Start use the existing installation lock.
 
+**Current VPS run** is recovery for a person using another Capsule. It uses
+the saved, pinned VPS address and explicit VPS owner authentication, not the
+Capsule's restricted connection key or a provider credential. It reads the
+current run through the same status command. There is no adoption, local
+fallback, initial-device dependency, or change to the original expiry. A
+confirmed Stop uses the existing full revocation path and must match the
+observed handoff and revision. Removing the initiating device's Hivra SSH
+key affects only that key; it does not stop the run or revoke provider keys.
+The owner password is not saved.
+
+A checked Start prepares the exact package and grant in an isolated,
+temporary workspace before stopping the service. Start preparation cannot
+dispatch provider requests. Setup preserves an existing checkpoint for the
+target Capsule even if it has no execution grant, and publishes the new
+binding only after adoption succeeds. A rejected candidate leaves the
+earlier assignment intact; no run history is added. A client requiring
+checked Start does not fall back to the older stop-before-check command.
+An older installed runtime must be explicitly updated before checked Start.
+
 When status or adoption addresses a replaced binding, the server returns that
 queried binding with `runner.state: replaced` and no workspace view. It does
 not evaluate, stop or expose the replacement's package, credentials, checkpoint

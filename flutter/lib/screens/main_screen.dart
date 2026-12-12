@@ -638,6 +638,18 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                         reinstall: reinstall,
                       ),
                   useOnline: () => _pluginRuntime.useWorkspaceOnline(record),
+                  manageVps: (password, operation, observed) {
+                    if (_pluginRuntime.activeCapsuleRootHex() !=
+                        workspaceOwner) {
+                      throw StateError('Capsule changed; reopen the plugin');
+                    }
+                    return _pluginRuntime.manageWorkspaceVps(
+                      record: record,
+                      password: password,
+                      operation: operation,
+                      observed: observed,
+                    );
+                  },
                   configureExecution: ({
                     required enabled,
                     required expiresAtMs,
