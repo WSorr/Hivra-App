@@ -9,12 +9,20 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../models/plugin_host_api_models.dart';
 import '../models/wasm_plugin_models.dart';
 import 'capsule_file_store.dart';
 import 'capsule_scoped_secret_vault.dart';
 import 'wasm_plugin_registry_service.dart';
 
 enum VpsRunOperation { view, stop, revokeDevice }
+
+class VpsStartRejected extends StateError {
+  VpsStartRejected([
+    super.message =
+        'The new assignment was not accepted. The existing VPS run was not replaced.',
+  ]);
+}
 
 /// Only authenticated transport and installation. Private workspace state and
 /// provider effects remain opaque and enter the existing workspace executor.
@@ -38,11 +46,22 @@ class PluginWorkspaceRemoteService {
   Future<String> _exchange(
     Map<String, dynamic> c,
     String command,
-    List<int> input,
-  ) {
+    List<int> input, {
+    Future<void> Function()? authorizeDispatch,
+  }) {
     validateConnection(c, c['owner'] as String, c['plugin_id'] as String);
-    return _requestTransport?.call(c, command, input) ??
-        _withClient(c, (client) => _execute(client, command, input));
+    Future<String> dispatch(Future<String> Function() send) async {
+      if (authorizeDispatch != null) await authorizeDispatch();
+      return send();
+    }
+
+    final transport = _requestTransport;
+    return transport == null
+        ? _withClient(
+          c,
+          (client) => dispatch(() => _execute(client, command, input)),
+        )
+        : dispatch(() => transport(c, command, input));
   }
 
   Future<Map<String, dynamic>?> connection(
@@ -355,27 +374,37 @@ class PluginWorkspaceRemoteService {
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic>? checkpoint,
     required Future<void> Function() authorize,
+    required Future<void> Function() onUnapplied,
   }) async {
-    final input = await _setupInput(
-      c,
-      record,
-      credentialBindings: credentialBindings,
-    );
-    if (checkpoint != null) input['checkpoint'] = checkpoint;
-    await authorize();
-    final result = _json(
-      await _exchange(
+    var dispatching = false;
+    try {
+      final input = await _setupInput(
         c,
-        'setup-checked',
-        utf8.encode('${jsonEncode(input)}\n'),
-      ),
-    );
-    if (result['error'] == 'start_rejected') {
-      throw StateError(
-        'The new assignment was not accepted. The existing VPS run was not replaced.',
+        record,
+        credentialBindings: credentialBindings,
       );
+      if (checkpoint != null) input['checkpoint'] = checkpoint;
+      final result = _json(
+        await _exchange(
+          c,
+          'setup-checked',
+          utf8.encode('${jsonEncode(input)}\n'),
+          authorizeDispatch: () async {
+            await authorize();
+            dispatching = true;
+          },
+        ),
+      );
+      if (result.length == 1 && result['error'] == 'start_rejected') {
+        throw VpsStartRejected();
+      }
+      return result;
+    } catch (error) {
+      // Once the command could reach the VPS, a lost response leaves the
+      // frozen handoff available for recovery.
+      if (!dispatching || error is VpsStartRejected) await onUnapplied();
+      rethrow;
     }
-    return result;
   }
 
   /// Server-owner recovery is intentionally separate from the Capsule's
@@ -462,7 +491,8 @@ class PluginWorkspaceRemoteService {
           result['binding'] is! Map ||
           !mapEquals(binding, result['binding'] as Map) ||
           result['runner']?['state'] != 'running' ||
-          result['observation_error'] != null) {
+          (result['observation_error'] != null &&
+              result['execution'] is! Map)) {
         throw StateError(
           'VPS run could not be verified. Refresh before retrying.',
         );
@@ -472,7 +502,8 @@ class PluginWorkspaceRemoteService {
 
     Map<String, dynamic> present(Map<String, dynamic> result) {
       final view = result['view'] as Map?;
-      final e = view?['execution'] as Map?;
+      final observedExecution = view?['execution'] as Map?;
+      final e = (result['execution'] as Map?) ?? observedExecution;
       return {
         'state': e?['running'] == true ? 'running' : 'idle',
         'token': {
@@ -492,7 +523,8 @@ class PluginWorkspaceRemoteService {
         'fields': view?['fields'],
         'rows': view?['rows'],
         'expires_at_ms': e?['expires_at_ms'],
-        'last_checked_at_ms': e?['last_checked_at_ms'],
+        'last_checked_at_ms': observedExecution?['last_checked_at_ms'],
+        'observation_error': result['observation_error'],
       };
     }
 
@@ -751,7 +783,7 @@ if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
         errorsDone.future,
       ]).timeout(timeout);
       if (command == 'setup-checked' && session.exitCode == 64) {
-        throw StateError(
+        throw VpsStartRejected(
           'Update the VPS runtime to enable checked Start. The current run was not replaced.',
         );
       }
@@ -962,7 +994,7 @@ printf '%s  %s\\n' '$digest' "\$base/staging/runner.tar.gz" | sha256sum -c - >/d
 tar -xzf "\$base/staging/runner.tar.gz" -C "\$base/staging" --no-same-owner
 rm "\$base/staging/runner.tar.gz"
 chmod 755 "\$base" "\$base/staging" "\$base/staging/bin" "\$base/staging/bin/hivra-workspace-runner"
-if [ -f "\$data/runner.json" ]; then
+if [ -f "\$data/runner.json" ] || [ -f "\$data/$workspacePendingSetupPath" ]; then
   systemctl stop hivra-workspace-runner.service
 fi
 rm -rf "\$base/previous"
@@ -1005,10 +1037,12 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
     data=/var/lib/hivra-workspace
     binary=/opt/hivra-workspace/current/bin/hivra-workspace-runner
     payload=/opt/hivra-workspace/.start.payload
+    pending="\$data/$workspacePendingSetupPath"
     [ ! -L "\$payload" ]
     rm -f "\$payload"
     restart=0
-    trap 'rm -f "\$payload"; if [ "\$restart" = 1 ] && [ -f "\$data/runner.json" ]; then systemctl start hivra-workspace-runner.service; fi' EXIT
+    if [ -f "\$pending" ]; then restart=1; fi
+    trap 'rm -f "\$payload"; if [ "\$restart" = 1 ] && { [ -f "\$data/runner.json" ] || [ -f "\$pending" ]; }; then systemctl start hivra-workspace-runner.service; fi' EXIT
     head -c 8388609 >"\$payload"
     [ "\$(wc -c <"\$payload")" -le 8388608 ]
     if ! runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" "\$binary" check-setup "\$data" <"\$payload" >/dev/null; then
@@ -1036,7 +1070,7 @@ HIVRA_CONTROL
 chmod 700 "\$base/control"
 systemctl daemon-reload
 systemctl enable hivra-workspace-runner.service >/dev/null 2>&1
-if [ -f "\$data/runner.json" ]; then
+if [ -f "\$data/runner.json" ] || [ -f "\$data/$workspacePendingSetupPath" ]; then
   systemctl start hivra-workspace-runner.service
 fi
 fi

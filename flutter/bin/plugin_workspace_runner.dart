@@ -52,37 +52,7 @@ Future<void> main(List<String> args) async {
       stdout.writeln(jsonEncode(result));
       return;
     }
-    final config = await _readPrivateJson(File('${root.path}/runner.json'));
-    final owner = config['owner'];
-    final pluginId = config['plugin_id'];
-    if (config.length != 5 ||
-        owner is! String ||
-        !RegExp(r'^[0-9a-f]{64}$').hasMatch(owner) ||
-        pluginId is! String ||
-        !RegExp(r'^[a-z][a-z0-9._-]{0,127}$').hasMatch(pluginId) ||
-        config['package_id'] is! String ||
-        config['package_digest'] is! String ||
-        !RegExp(r'^[0-9a-f]{64}$').hasMatch(config['package_digest']) ||
-        config['executor_id'] is! String ||
-        !RegExp(r'^[0-9a-f]{64}$').hasMatch(config['executor_id'])) {
-      throw const FormatException('Invalid runner binding');
-    }
-    final registry = WasmPluginRegistryService(
-      dataDirs: UserVisibleDataDirectoryService(runtimeRootOverride: root.path),
-    );
-    phase = 'native_runtime';
-    final runtime = WorkspaceRunner.runtimeFor(
-      root,
-      config,
-      registry,
-      runnerGeneration: WorkspaceRunner.processGeneration,
-    );
-    final runner = WorkspaceRunner(
-      root: root,
-      runtime: runtime,
-      registry: registry,
-      binding: config,
-    );
+    final runner = WorkspaceRunner.installed(root);
     final shutdown = Completer<void>();
     final signals = [
       ProcessSignal.sigterm.watch().listen((_) {
@@ -124,9 +94,10 @@ class WorkspaceRunner {
       PluginWorkspaceRuntime.processGeneration;
 
   final Directory root;
-  final PluginWorkspaceRuntime runtime;
-  final WasmPluginRegistryService registry;
-  final Map<String, dynamic> binding;
+  PluginWorkspaceRuntime? _runtime;
+  PluginWorkspaceRuntime get runtime => _runtime!;
+  late final WasmPluginRegistryService registry;
+  late final Map<String, dynamic> binding;
   final int _startedAt = DateTime.now().millisecondsSinceEpoch;
   RandomAccessFile? _lease;
   ServerSocket? _server;
@@ -139,10 +110,12 @@ class WorkspaceRunner {
 
   WorkspaceRunner({
     required this.root,
-    required this.runtime,
+    required PluginWorkspaceRuntime runtime,
     required this.registry,
     required this.binding,
-  });
+  }) : _runtime = runtime;
+
+  WorkspaceRunner.installed(this.root);
 
   static PluginWorkspaceRuntime runtimeFor(
     Directory root,
@@ -239,7 +212,19 @@ class WorkspaceRunner {
     }
     final lock = checkOnly ? null : await _acquireRunnerLease(root);
     try {
-      final stage = await Directory.systemTemp.createTemp('hivra-setup-');
+      final pending = File('${root.path}/$workspacePendingSetupPath');
+      final Directory stage;
+      if (checkOnly) {
+        if (await FileSystemEntity.type(pending.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          throw StateError('The previous Start is awaiting recovery');
+        }
+        stage = await Directory.systemTemp.createTemp('hivra-setup-');
+      } else {
+        await _recoverSetup(root);
+        stage = await pending.parent.create();
+      }
+      var publishing = false;
       try {
         final before = await _setupFiles(root, input);
         for (final entry in before.entries) {
@@ -254,11 +239,12 @@ class WorkspaceRunner {
             input,
             retain: before.keys.toSet(),
           );
-          await _publishSetup(root, before, after);
+          publishing = true;
+          await _publishSetup(root, pending, before, after);
         }
         return binding;
       } finally {
-        await stage.delete(recursive: true);
+        if (!publishing) await stage.delete(recursive: true);
       }
     } finally {
       if (lock != null) {
@@ -266,6 +252,52 @@ class WorkspaceRunner {
         _ownedRoots.remove(lock.$1);
       }
     }
+  }
+
+  static const _setupWorkspaceLimits = {
+    'workspace.v1.json': 1024 * 1024,
+    'workspace-execution.v1.json': 8192,
+    'external_effects.v1.json': 8 * 1024 * 1024,
+  };
+
+  static int _setupFileLimit(String path) {
+    if (path == 'runner.json' || path == 'credentials.json') return 8192;
+    if (path == 'Plugins/registry.json') return 65536;
+    if (RegExp(r'^Plugins/[A-Za-z0-9._-]+\.zip$').hasMatch(path)) {
+      return 4 * 1024 * 1024;
+    }
+    final workspace = RegExp(
+      r'^capsules/[a-f0-9]{64}/plugin_state/[a-z][a-z0-9._-]{0,127}/([^/]+)$',
+    ).firstMatch(path);
+    final limit = _setupWorkspaceLimits[workspace?.group(1)];
+    if (limit == null) throw StateError('Unexpected setup file');
+    return limit;
+  }
+
+  static Future<List<int>?> _readSetupFile(Directory root, String path) async {
+    final limit = _setupFileLimit(path);
+    var parent = root.path;
+    final segments = path.split('/');
+    for (final name in segments.take(segments.length - 1)) {
+      parent = '$parent/$name';
+      final kind = await FileSystemEntity.type(parent, followLinks: false);
+      if (kind == FileSystemEntityType.notFound) return null;
+      if (kind != FileSystemEntityType.directory) {
+        throw StateError('Setup directory is not private state');
+      }
+    }
+    final file = File('${root.path}/$path');
+    final kind = await FileSystemEntity.type(file.path, followLinks: false);
+    if (kind == FileSystemEntityType.notFound) return null;
+    if (kind != FileSystemEntityType.file ||
+        ((path == 'runner.json' || path == 'credentials.json') &&
+            (await file.stat()).mode & 0x3f != 0) ||
+        await file.length() > limit) {
+      throw StateError('Invalid setup file');
+    }
+    final bytes = await file.readAsBytes();
+    if (bytes.length > limit) throw StateError('Setup file exceeds bound');
+    return bytes;
   }
 
   // Only files owned by this setup are staged. This is not a copy of the
@@ -276,40 +308,13 @@ class WorkspaceRunner {
     Set<String> retain = const {},
   }) async {
     final files = <String, List<int>?>{};
-    Future<void> read(String path, int limit) async {
-      var parent = root.path;
-      final segments = path.split('/');
-      for (final name in segments.take(segments.length - 1)) {
-        parent = '$parent/$name';
-        final kind = await FileSystemEntity.type(parent, followLinks: false);
-        if (kind == FileSystemEntityType.notFound) {
-          files[path] = null;
-          return;
-        }
-        if (kind != FileSystemEntityType.directory) {
-          throw StateError('Setup directory is not private state');
-        }
-      }
-      final file = File('${root.path}/$path');
-      final kind = await FileSystemEntity.type(file.path, followLinks: false);
-      if (kind == FileSystemEntityType.notFound) {
-        files[path] = null;
-        return;
-      }
-      if (kind != FileSystemEntityType.file ||
-          ((path == 'runner.json' || path == 'credentials.json') &&
-              (await file.stat()).mode & 0x3f != 0) ||
-          await file.length() > limit) {
-        throw StateError('Invalid setup file');
-      }
-      final bytes = await file.readAsBytes();
-      if (bytes.length > limit) throw StateError('Setup file exceeds bound');
-      files[path] = bytes;
+    Future<void> read(String path) async {
+      files[path] = await _readSetupFile(root, path);
     }
 
-    await read('runner.json', 8192);
-    await read('credentials.json', 8192);
-    await read('Plugins/registry.json', 65536);
+    await read('runner.json');
+    await read('credentials.json');
+    await read('Plugins/registry.json');
     final priorBytes = files['runner.json'];
     final prior =
         priorBytes == null ? null : jsonDecode(utf8.decode(priorBytes));
@@ -327,7 +332,7 @@ class WorkspaceRunner {
           !RegExp(r'^[A-Za-z0-9._-]+\.zip$').hasMatch(name)) {
         throw StateError('Invalid installed workspace package name');
       }
-      await read('Plugins/$name', 4 * 1024 * 1024);
+      await read('Plugins/$name');
     }
     final owners = <String>{
       '${input['owner']}/${input['plugin_id']}',
@@ -339,14 +344,14 @@ class WorkspaceRunner {
       }
       final parts = owner.split('/');
       final dir = 'capsules/${parts[0]}/plugin_state/${parts[1]}';
-      await read('$dir/workspace.v1.json', 1024 * 1024);
-      await read('$dir/workspace-execution.v1.json', 8192);
-      await read('$dir/external_effects.v1.json', 8 * 1024 * 1024);
+      for (final name in _setupWorkspaceLimits.keys) {
+        await read('$dir/$name');
+      }
     }
     // The superseded package or Capsule may no longer be under the staged
     // binding, but its final control and unresolved evidence still belong here.
     for (final path in retain.difference(files.keys.toSet())) {
-      await read(path, 8 * 1024 * 1024);
+      await read(path);
     }
     return files;
   }
@@ -371,6 +376,7 @@ class WorkspaceRunner {
 
   static Future<void> _publishSetup(
     Directory root,
+    File pending,
     Map<String, List<int>?> before,
     Map<String, List<int>?> after,
   ) async {
@@ -382,38 +388,59 @@ class WorkspaceRunner {
           : sha256.convert(old) != sha256.convert(next);
     }
 
-    final obsolete =
-        after.keys
-            .where(
-              (path) =>
-                  path.startsWith('Plugins/') &&
-                  path.endsWith('.zip') &&
-                  after[path] == null,
-            )
-            .toSet();
-    final keys = [
-      ...after.keys.where(
-        (path) => path.endsWith('.zip') && !obsolete.contains(path),
-      ),
-      ...after.keys.where(
-        (path) => !path.endsWith('.zip') && path != 'runner.json',
-      ),
-      'runner.json',
-    ];
-    final applied = <String>[];
-    try {
-      for (final path in keys.where(changed)) {
-        applied.add(path);
-        await _writeSetupFile(root, path, after[path]);
-      }
-    } catch (_) {
-      for (final path in applied.reversed) {
-        await _writeSetupFile(root, path, before[path]);
-      }
-      rethrow;
+    final changes = {
+      for (final path in after.keys.where(changed)) path: after[path]?.length,
+    };
+    if (changes.isEmpty) {
+      await pending.parent.delete(recursive: true);
+      return;
     }
-    for (final path in obsolete.where(changed)) {
-      await _writeSetupFile(root, path, null);
+    // The marker commits an already prepared candidate. Until it is durable,
+    // no live file can change. Startup can replay the same bytes under the
+    // runner lease, without invoking Start again or renewing its permission.
+    await _syncSetup(root);
+    await _writePrivateJson(pending, changes);
+    await _recoverSetup(root);
+  }
+
+  static Future<void> _recoverSetup(Directory root) async {
+    final pending = File('${root.path}/$workspacePendingSetupPath');
+    final stage = pending.parent;
+    final stageType = await FileSystemEntity.type(
+      stage.path,
+      followLinks: false,
+    );
+    if (stageType == FileSystemEntityType.notFound) return;
+    if (stageType != FileSystemEntityType.directory) {
+      throw StateError('Invalid setup staging directory');
+    }
+    if (await FileSystemEntity.type(pending.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      final changes = await _readPrivateJson(pending);
+      await _syncSetup(root);
+      for (final entry in changes.entries) {
+        final bytes = await _readSetupFile(stage, entry.key);
+        if (entry.value != bytes?.length) {
+          throw StateError('Prepared setup file changed');
+        }
+        await _writeSetupFile(root, entry.key, bytes);
+      }
+      await _syncSetup(root);
+      await pending.delete();
+    }
+    // Persist marker removal before removing the staged files the marker
+    // references. An interruption here can leave only disposable staging.
+    await _syncSetup(root);
+    await stage.delete(recursive: true);
+  }
+
+  static Future<void> _syncSetup(Directory root) async {
+    final result = await Process.run(
+      'sync',
+      Platform.isLinux ? ['-f', root.path] : [],
+    );
+    if (result.exitCode != 0) {
+      throw StateError('Cannot persist workspace setup');
     }
   }
 
@@ -679,6 +706,36 @@ class WorkspaceRunner {
     }
   }
 
+  Future<void> _openInstalledWorkspace() async {
+    startupPhase = 'setup_recovery';
+    await _recoverSetup(root);
+    startupPhase = 'configuration';
+    final config = await _readPrivateJson(File('${root.path}/runner.json'));
+    final pluginId = config['plugin_id'];
+    if (config.length != 5 ||
+        pluginId is! String ||
+        !RegExp(r'^[a-z][a-z0-9._-]{0,127}$').hasMatch(pluginId) ||
+        config['package_id'] is! String ||
+        !['owner', 'package_digest', 'executor_id'].every(
+          (field) =>
+              config[field] is String &&
+              RegExp(r'^[0-9a-f]{64}$').hasMatch(config[field] as String),
+        )) {
+      throw const FormatException('Invalid runner binding');
+    }
+    binding = config;
+    registry = WasmPluginRegistryService(
+      dataDirs: UserVisibleDataDirectoryService(runtimeRootOverride: root.path),
+    );
+    startupPhase = 'native_runtime';
+    _runtime = runtimeFor(
+      root,
+      binding,
+      registry,
+      runnerGeneration: processGeneration,
+    );
+  }
+
   Future<void> start() async {
     if (_lease != null || _closing) throw StateError('Runner already started');
     if (await FileSystemEntity.type(root.path, followLinks: false) !=
@@ -695,6 +752,7 @@ class WorkspaceRunner {
     _ownedRoot = ownedRoot;
     _lease = lease;
     try {
+      if (_runtime == null) await _openInstalledWorkspace();
       startupPhase = 'package_binding';
       final record = await _record();
       // Restart never manufactures a new grant, plan or order identity, and
@@ -786,6 +844,7 @@ class WorkspaceRunner {
     final recovery = !current && command == 'return';
     final record = matchedRecord ?? await _record();
     Map<String, dynamic>? view;
+    Map<String, dynamic>? execution;
     String? observationError;
     switch (command) {
       case 'adopt':
@@ -799,10 +858,11 @@ class WorkspaceRunner {
         );
       case 'status':
         if (!byHandoff && request.length != 6) throw const FormatException();
+        execution = await runtime.readWorkspaceExecutionStatus(record);
         try {
           // A fresh installation is not a second workspace. Until adoption,
           // health checks must not initialize package state and obstruct import.
-          if (await runtime.readWorkspaceExecution(record) != null) {
+          if (execution != null) {
             view = await runtime.runWorkspaceAction(
               record: record,
               action: 'open',
@@ -814,6 +874,8 @@ class WorkspaceRunner {
               'Exchange/workspace observation unavailable; '
               'runner is running, retained lifecycle is not verified';
         }
+        // A permission change may have completed while the view was rendered.
+        execution = await runtime.readWorkspaceExecutionStatus(record);
       case 'action':
         if (request.length != 8 ||
             request['action'] is! String ||
@@ -894,6 +956,9 @@ class WorkspaceRunner {
           settings: Map<String, dynamic>.from(request['settings'] as Map),
           expectedHandoffId: request['handoff_id'] as String?,
         );
+        if (request['revoke'] == true) {
+          execution = view['execution'] as Map<String, dynamic>;
+        }
       case 'forget':
         if (request.length != 6) throw const FormatException();
         final control = await runtime.readWorkspaceExecution(
@@ -926,6 +991,7 @@ class WorkspaceRunner {
         'execution_controls': _executionControls,
       },
       'view': view,
+      if (execution != null) 'execution': execution,
       if (observationError != null) 'observation_error': observationError,
     };
   }
@@ -934,13 +1000,14 @@ class WorkspaceRunner {
 
   Future<void> _close() async {
     _closing = true;
-    runtime.stopWorkspaceScheduling(permanently: true);
+    final activeRuntime = _runtime;
+    activeRuntime?.stopWorkspaceScheduling(permanently: true);
     await _server?.close();
     for (final client in _clients.toList()) {
       client.destroy();
     }
     await Future.wait(_requests.toList());
-    await runtime.drainWorkspaceActions(binding['plugin_id'] as String);
+    await activeRuntime?.drainWorkspaceActions(binding['plugin_id'] as String);
     // Do not unlink after releasing the lease: a new owner may already have
     // installed its socket. The stale socket is removed at the next startup.
     await _lease?.close();
@@ -1001,16 +1068,27 @@ class WorkspaceRunner {
     'executor_id',
   };
 
-  static Future<bool> _isVacantRoot(Directory root) async =>
-      await FileSystemEntity.type(root.path, followLinks: false) ==
-          FileSystemEntityType.directory &&
-      (await root.stat()).mode & 0x3f == 0 &&
-      !await root
-          .list(followLinks: false)
-          .any(
-            (entry) =>
-                entry is! File || entry.path != '${root.path}/runner.lock',
-          );
+  static Future<bool> _isVacantRoot(Directory root) async {
+    if (await FileSystemEntity.type(root.path, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        (await root.stat()).mode & 0x3f != 0) {
+      return false;
+    }
+    final pending = File('${root.path}/$workspacePendingSetupPath');
+    // Start can leave its private staging directory before it commits. Only
+    // a journal or live files indicate an assignment that may need recovery.
+    if (await FileSystemEntity.type(pending.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return false;
+    }
+    return !await root
+        .list(followLinks: false)
+        .any(
+          (entry) =>
+              !(entry is File && entry.path == '${root.path}/runner.lock') &&
+              !(entry is Directory && entry.path == pending.parent.path),
+        );
+  }
 
   Future<bool> _hasNoCapsuleData() async {
     final ownedRoot = _ownedRoot;

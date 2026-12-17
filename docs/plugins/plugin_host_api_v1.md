@@ -124,20 +124,26 @@ health. Runtime installation and Start use the existing installation lock.
 **Current VPS run** is recovery for a person using another Capsule. It uses
 the saved, pinned VPS address and explicit VPS owner authentication, not the
 Capsule's restricted connection key or a provider credential. It reads the
-current run through the same status command. There is no adoption, local
-fallback, initial-device dependency, or change to the original expiry. A
-confirmed Stop uses the existing full revocation path and must match the
-observed handoff and revision. Removing the initiating device's Hivra SSH
-key affects only that key; it does not stop the run or revoke provider keys.
-The owner password is not saved.
+current run through the same status command. The host grant supplies the Stop
+token and revocation receipt even when the package view fails. There is no
+adoption, local fallback, dependency on the initial device, or change to the
+original expiry. The server checks the observed handoff and revision under the
+grant lease when applying a confirmed Stop. Removing the initiating device's
+Hivra SSH key revokes that device's Hivra access. The owner password is not saved.
 
 A checked Start prepares the exact package and grant in an isolated,
 temporary workspace before stopping the service. Start preparation cannot
 dispatch provider requests. Setup preserves an existing checkpoint for the
 target Capsule even if it has no execution grant, and publishes the new
-binding only after adoption succeeds. A rejected candidate leaves the
-earlier assignment intact; no run history is added. A client requiring
-checked Start does not fall back to the older stop-before-check command.
+binding only after adoption succeeds. The runner persists the prepared change
+before publishing any live files. It finishes an interrupted publication under
+its startup lease before loading the binding, credentials or scheduler. A
+rejected candidate leaves the earlier assignment intact. A failure before
+dispatch or an explicit VPS rejection restores the preceding source grant if
+the candidate handoff is still current. A missing acknowledgement after
+dispatch retains the frozen handoff for recovery. Setup adds
+no run history. A client requiring checked Start does not fall back to the
+older stop-before-check command.
 An older installed runtime must be explicitly updated before checked Start.
 
 When status or adoption addresses a replaced binding, the server returns that
@@ -148,9 +154,10 @@ read-only executor, with execution disabled in the package invocation. The
 saved permission terms remain available for a later owner Start; no dispatch,
 write, scheduler or local fallback is admitted by observation. A replacement
 reported by status applies even after a successful adoption acknowledgement.
-An installed runtime with an empty private data directory answers `status`
-and acknowledgement-only `adopt` with `not_started` and its execution controls
-before the service has a socket.
+An installed runtime without live data or a committed Start journal answers
+`status` and acknowledgement-only `adopt` with `not_started` and its execution
+controls before the service has a socket. This includes the staging directory
+left by an interrupted first Start before commit.
 A failed request, including a stored assignment with an unreachable process,
 presents retained settings with unavailable status. Both views keep the existing
 VPS selected and a new Start available without root reconnection.
@@ -176,7 +183,7 @@ the remote stop is still unconfirmed. The owner can retry through Revoke plugin
 permissions.
 
 Execution controls 6 let Revoke identify the saved `handoff_id`. A freshly
-installed runtime with an empty data directory, or a registered runner without
+installed runtime without a committed assignment, or a registered runner without
 Capsule data, can acknowledge its absence while holding the same lease as
 `setup`. Only the matching reply from the pinned VPS closes that locally
 revoked handoff. The saved connection, opaque checkpoint and unresolved
@@ -482,9 +489,10 @@ Choice fields use `source.action` through the same action executor and return
 those choices. The host reuses a matching active grant, or opens the same owner
 permission dialog before loading. Cancel dispatches nothing. A choice grant
 creates no schedule and never implies connected credentials or Start. When a
-VPS owns the assignment, the same action executor loads choices on the device
-from the installed package with no workspace state or settings. It admits only
-capability description and public GETs within the declared choice scope. These
+VPS owns the assignment or is selected for Start, the executor loads choices
+on the device from the installed package with no workspace state or settings.
+It admits only capability description and public GETs within the declared
+choice scope. These
 reads reuse matching active owner access or the same dialog's approval for this
 chooser, without changing the assignment grant or writing package state.
 
@@ -609,6 +617,13 @@ Its historical package may still be removed from the installed inventory.
   separate observations; an expired grant remains visibly expired even when
   the server process is running. These are presentation rules over existing
   host metadata, not additional package state or authorization steps.
+  When an assignment was replaced, the Current VPS run panel shows only
+  evidence from the existing owner-confirmed status read. It never fills the
+  new assignment form. When a VPS Start submits settings and there is no
+  verified current assignment for the installed package, choices declaring
+  `source.access` require a fresh selection. Neither a retained view nor edits
+  to other fields count as a selection. A Start declaring `settings: false`
+  uses the package's own configuration and preserves the form draft.
   Local and headless execution share `PluginWorkspaceRuntime`, the same vault
   ports, workspace serialization/OS lease and package binding checks. Existing
   local/VPS custody still has one executor and no implicit local fallback.
