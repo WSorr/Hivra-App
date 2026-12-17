@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+
 import '../services/plugin_capability_dispatcher.dart';
 import '../services/plugin_workspace_remote_service.dart' show VpsRunOperation;
 
@@ -77,8 +78,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   static const _permissionDurationError =
       'Enter a duration above 0 and at most 1000000 hours. Use a decimal point for part of an hour.';
   final Map<String, TextEditingController> _fields = {};
+  final Set<String> _selectedVpsChoices = {};
   String _nextStartHours = '';
   Map<String, dynamic>? _view;
+  ({Map<String, dynamic> run, int viewedAt})? _currentVpsRun;
   String? _error;
   bool _busy = false;
   bool _stopping = false;
@@ -166,9 +169,48 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       },
   };
 
-  bool get _remoteSelected =>
-      _view?['host_connection']?['target'] == 'vps' ||
-      _view?['host_connection']?['selected'] == true;
+  bool get _remoteSelected => _selectsVps(_view);
+
+  static bool _selectsVps(Map? view) =>
+      view?['host_connection']?['target'] == 'vps' ||
+      view?['host_connection']?['selected'] == true;
+
+  static ({Object? host, Object? port}) _vpsAddress(Map? view) => (
+    host: view?['host_connection']?['host'],
+    port: view?['host_connection']?['port'],
+  );
+
+  static bool _needsNewVpsChoices(Map? view, bool unavailable) {
+    final connection = view?['host_connection'];
+    return _selectsVps(view) &&
+        (unavailable ||
+            connection['target'] != 'vps' ||
+            connection['health'] != 'running' ||
+            connection['package_updated'] == true) &&
+        (view?['actions'] as List? ?? const []).whereType<Map>().any(
+          _startsWithDraft,
+        );
+  }
+
+  static bool _startsWithDraft(Map? action) =>
+      action?['host'] == 'workspace.start' &&
+      action?['id'] != 'open' &&
+      action?['settings'] != false;
+
+  static bool _isExternalChoice(Map field) =>
+      field['type'] == 'choice' && field['source']?['access'] is Map;
+
+  bool get _needsVpsChoices =>
+      _needsNewVpsChoices(_view, _observationUnavailable);
+
+  List<Map> get _missingVpsChoices => [
+    if (_needsVpsChoices)
+      for (final field in (_view?['fields'] as List).cast<Map>())
+        if (_isExternalChoice(field) &&
+            (!_selectedVpsChoices.contains(field['id']) ||
+                _fields[field['id']]?.text.trim().isNotEmpty != true))
+          field,
+  ];
 
   bool get _assignedToVps =>
       _view?['host_connection']?['target'] == 'vps' ||
@@ -201,6 +243,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       return;
     }
     if (_busy || _choosing) return;
+    if (_startsWithDraft(selectedAction) && _missingVpsChoices.isNotEmpty) {
+      return;
+    }
     if (_observationUnavailable &&
         !_remoteSelected &&
         const {'workspace.start'}.contains(hostAction)) {
@@ -311,7 +356,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       if (!canPresent()) return;
       setState(() {
         _presentFields(view, keepDraft: !submitSettings);
-        _observationUnavailable = _isSavedView(view);
         if (background) _error = null;
       });
       _refresh?.cancel();
@@ -328,7 +372,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         _error = _describeError(error);
         if (action == 'open' ||
             (_remoteSelected && error is! FormatException)) {
-          _observationUnavailable = true;
+          _markObservationUnavailable();
         }
       });
     } finally {
@@ -343,17 +387,48 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     }
   }
 
-  void _presentFields(Map<String, dynamic> view, {required bool keepDraft}) {
-    final previous = {
-      for (final f in _view?['fields'] as List? ?? const []) f['id']: f['type'],
+  void _presentFields(
+    Map<String, dynamic> view, {
+    required bool keepDraft,
+    bool observationFailed = false,
+  }) {
+    final unavailable = observationFailed || _isSavedView(view);
+    final needsChoices = _needsNewVpsChoices(view, unavailable);
+    final neededChoices = _needsVpsChoices;
+    final sameVps = _vpsAddress(_view) == _vpsAddress(view);
+    final previous = <String, Map>{
+      for (final field in (_view?['fields'] as List? ?? const []).cast<Map>())
+        field['id'] as String: field,
     };
     final ids = <String>{};
     var keptDraft = false;
-    for (final field in view['fields'] as List) {
+    for (final field in (view['fields'] as List).cast<Map>()) {
       final id = field['id'] as String;
       ids.add(id);
       final controller = _fields.putIfAbsent(id, () => TextEditingController());
-      if (keepDraft && _edited && previous[id] == field['type']) {
+      final externalChoice = _isExternalChoice(field);
+      final keepVpsChoice =
+          keepDraft &&
+          neededChoices &&
+          sameVps &&
+          _selectedVpsChoices.contains(id) &&
+          previous[id]?['source']?['action'] == field['source']?['action'];
+      if (needsChoices && externalChoice) {
+        // A retained checkpoint or an edit to another field is not a choice
+        // for a new assignment. Only the picker can set this draft value.
+        if (keepVpsChoice) {
+          keptDraft = true;
+        } else {
+          _selectedVpsChoices.remove(id);
+          if (controller.text.isNotEmpty) controller.clear();
+        }
+        continue;
+      }
+      _selectedVpsChoices.remove(id);
+      if (keepDraft &&
+          _edited &&
+          previous[id]?['type'] == field['type'] &&
+          (!neededChoices || !externalChoice || keepVpsChoice)) {
         keptDraft = true;
       } else {
         final value = field['value'].toString();
@@ -363,9 +438,22 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     for (final id in _fields.keys.where((id) => !ids.contains(id)).toList()) {
       _fields.remove(id)!.dispose();
     }
+    _selectedVpsChoices.retainAll(ids);
+    if (!sameVps || view['host_connection']?['health'] != 'replaced') {
+      _currentVpsRun = null;
+    }
     _view = view;
+    _observationUnavailable = unavailable;
     _edited = keptDraft;
     if (!keptDraft) _nextStartHours = '';
+  }
+
+  void _markObservationUnavailable() {
+    if (_view case final view?) {
+      _presentFields(view, keepDraft: true, observationFailed: true);
+    } else {
+      _observationUnavailable = true;
+    }
   }
 
   bool _isSavedView(Map view) {
@@ -395,14 +483,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         setState(() {
           _presentFields(stopped, keepDraft: true);
           _error = null;
-          _observationUnavailable = _isSavedView(stopped);
         });
       }
     } catch (error) {
       if (mounted && generation == _presentationGeneration) {
         setState(() {
           _error = _describeError(error);
-          _observationUnavailable = true;
+          _markObservationUnavailable();
         });
       }
     } finally {
@@ -423,13 +510,41 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     _ => error.toString(),
   };
 
+  List<Widget> _vpsRunFacts(Map<String, dynamic> run, {bool compact = false}) {
+    final summary = run['summary'] as String?;
+    return [
+      Text(
+        run['state'] == 'running' ? 'Running on VPS' : 'No active VPS run',
+        style: Theme.of(context).textTheme.titleMedium,
+      ),
+      if (run['observation_error'] != null)
+        const Text('Workspace details unavailable.'),
+      if (summary?.isNotEmpty == true) Text(summary!),
+      if (!compact || summary?.isNotEmpty != true)
+        for (final field in (run['fields'] as List? ?? const [])
+            .whereType<Map>()
+            .take(8))
+          if (field['advanced'] != true &&
+              field['type'] != 'password' &&
+              field['label'] is String &&
+              field['value'] != null)
+            Text('${field['label']}: ${field['value']}'),
+      if (run['expires_at_ms'] case final int expires)
+        if (expires > 0) Text('Permission until ${_displayTime(expires)}'),
+      if (run['last_checked_at_ms'] case final int last)
+        Text('Last cycle: ${_displayTime(last)}'),
+    ];
+  }
+
   Future<void> _manageCurrentVpsRun() async {
     final manage = widget.manageVps;
     if (manage == null || _busy || _choosing) return;
+    final address = _vpsAddress(_view);
     var password = '';
     var checking = false;
+    var attempted = false;
     String? error;
-    Map<String, dynamic>? run;
+    ({Map<String, dynamic> run, int viewedAt})? observation;
     setState(() => _choosing = true);
     try {
       await showDialog<void>(
@@ -478,13 +593,25 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     checking = true;
                     error = null;
                   });
+                  attempted = true;
                   try {
-                    final result = await manage(password, operation, run);
-                    if (dialog.mounted) update(() => run = result);
+                    final result = await manage(
+                      password,
+                      operation,
+                      observation?.run,
+                    );
+                    if (dialog.mounted) {
+                      update(() {
+                        observation = (
+                          run: result,
+                          viewedAt: DateTime.now().millisecondsSinceEpoch,
+                        );
+                      });
+                    }
                   } catch (e) {
                     if (dialog.mounted) {
                       update(() {
-                        run = null;
+                        observation = null;
                         error = _describeError(e);
                       });
                     }
@@ -493,7 +620,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   }
                 }
 
-                final current = run;
+                final current = observation?.run;
                 final stops = current?['can_stop'] == true;
                 return PopScope(
                   canPop: !checking,
@@ -524,31 +651,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               ),
                             ),
                           ] else ...[
-                            Text(
-                              current['state'] == 'running'
-                                  ? 'Running on VPS'
-                                  : 'No active VPS run',
-                              style: Theme.of(dialog).textTheme.titleMedium,
-                            ),
-                            if (current['summary'] case final String summary)
-                              if (summary.isNotEmpty) Text(summary),
-                            for (final field in (current['fields'] as List? ??
-                                    const [])
-                                .whereType<Map>()
-                                .take(8))
-                              if (field['advanced'] != true &&
-                                  field['type'] != 'password' &&
-                                  field['label'] is String &&
-                                  field['value'] != null)
-                                Text('${field['label']}: ${field['value']}'),
-                            if (current['expires_at_ms'] case final int expires)
-                              if (expires > 0)
-                                Text(
-                                  'Permission until ${_displayTime(expires)}',
-                                ),
-                            if (current['last_checked_at_ms']
-                                case final int last)
-                              Text('Last cycle: ${_displayTime(last)}'),
+                            ..._vpsRunFacts(current),
                             if (current['message'] case final String message)
                               if (message.isNotEmpty) Text(message),
                             if (current['details'] case final String details)
@@ -615,7 +718,16 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       );
     } finally {
       password = '';
-      if (mounted) setState(() => _choosing = false);
+      if (mounted) {
+        setState(() {
+          _choosing = false;
+          if (attempted &&
+              _view?['host_connection']?['health'] == 'replaced' &&
+              _vpsAddress(_view) == address) {
+            _currentVpsRun = observation;
+          }
+        });
+      }
     }
   }
 
@@ -1304,7 +1416,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       settings: retainedAccess == null ? settings : const {},
     );
     if (!mounted || generation != _presentationGeneration) return false;
-    setState(() => _view = view);
+    setState(
+      () => _presentFields(view, keepDraft: scope?['start_action'] == null),
+    );
     return true;
   }
 
@@ -1323,6 +1437,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
               : const TextInputType.numberWithOptions(decimal: true),
       decoration: InputDecoration(
         labelText: raw['label'] as String,
+        hintText:
+            _needsVpsChoices && _isExternalChoice(raw)
+                ? 'Choose ${(raw['label'] as String).toLowerCase()}'
+                : null,
         border: const OutlineInputBorder(),
         suffixIcon:
             raw['type'] == 'choice' ? const Icon(Icons.arrow_drop_down) : null,
@@ -1336,10 +1454,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final source = field['source'] as Map;
     final action = source['action'];
     final access = (source['access'] as Map?)?.cast<String, dynamic>();
-    final loadLocal =
-        _view?['host_connection']?['target'] == 'vps'
-            ? widget.loadLocalChoices
-            : null;
+    final loadLocal = _remoteSelected ? widget.loadLocalChoices : null;
     var approved = false;
     Future<Map<String, dynamic>> load() async {
       if (action is! String) throw StateError('Choice source is unavailable');
@@ -1478,6 +1593,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       if (mounted && selected != null && selected != _fields[id]!.text) {
         setState(() {
           _fields[id]!.text = selected;
+          if (_needsVpsChoices && _isExternalChoice(field)) {
+            _selectedVpsChoices.add(id);
+          }
           _edited = true;
           _error = null;
         });
@@ -1495,8 +1613,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final execution = view?['execution'];
+    final connectionHealth = view?['host_connection']?['health'];
+    final assignmentReplaced = connectionHealth == 'replaced';
+    final missingVpsChoices = _missingVpsChoices;
     final statusTitle =
-        _observationUnavailable
+        assignmentReplaced
+            ? 'Current VPS run'
+            : _observationUnavailable
             ? 'Saved workspace'
             : _actionResultVisible
             ? 'Last action result'
@@ -1527,8 +1650,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         }).toList();
     final declaredStop =
         actions.where((a) => a['host'] == 'workspace.stop').firstOrNull;
-    final connectionHealth = view?['host_connection']?['health'];
-    final assignmentReplaced = connectionHealth == 'replaced';
     final clearSaved =
         assignmentReplaced ||
         connectionHealth == 'not_started' && _assignedToVps;
@@ -1592,10 +1713,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final showConfiguration =
         primaryFields.isNotEmpty || hasAdvanced || confirmedFields.isNotEmpty;
     final startInConfiguration =
-        primaryFields.isNotEmpty &&
+        (primaryFields.isNotEmpty || fields.any(_isExternalChoice)) &&
                 widget.configureExecution != null &&
                 startAccess is Map
-            ? actions.where((a) => a['host'] == 'workspace.start').singleOrNull
+            ? actions.where(_startsWithDraft).singleOrNull
             : null;
     final configureFirst =
         startInConfiguration != null && !showStop && !_observationUnavailable;
@@ -1653,7 +1774,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       final VoidCallback? onPressed =
           action['host'] == 'workspace.stop'
               ? () => _run(action['id'] as String)
-              : _busy || _choosing
+              : _busy ||
+                  _choosing ||
+                  (_startsWithDraft(action) && missingVpsChoices.isNotEmpty)
               ? null
               : () => _run(action['id'] as String);
       final key = ValueKey('plugin-action-${action['id']}');
@@ -1686,7 +1809,17 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           );
     }
 
-    Widget configuration(Map<String, dynamic> view) => panel('Configuration', [
+    Widget currentVpsRunButton() => OutlinedButton(
+      key: const ValueKey('workspace-current-vps-run'),
+      onPressed: _busy || _choosing ? null : _manageCurrentVpsRun,
+      child: Text(assignmentReplaced ? 'View current run' : 'Current VPS run'),
+    );
+
+    final configurationTitle =
+        assignmentReplaced ? 'New assignment' : 'Configuration';
+    Widget configuration(
+      Map<String, dynamic> view,
+    ) => panel(configurationTitle, [
       if (fields.isEmpty && confirmedFields.isNotEmpty) ...[
         Text(
           'Last confirmed settings (read only)',
@@ -1752,11 +1885,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       if (startInConfiguration != null) ...[
         const SizedBox(height: 8),
         actionButton(startInConfiguration, true),
-        if (_remoteSelected)
-          const Padding(
-            padding: EdgeInsets.only(top: 8),
+        if (missingVpsChoices.isNotEmpty || _remoteSelected)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
             child: Text(
-              'Start applies these settings on the selected VPS. Previously accepted actions are not undone.',
+              missingVpsChoices.isNotEmpty
+                  ? 'Required before Start: ${missingVpsChoices.map((field) => field['label']).join(', ')}.'
+                  : 'Start applies these settings on the selected VPS. Previously accepted actions are not undone.',
             ),
           ),
       ],
@@ -1833,6 +1968,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       child: Text(
                         view == null
                             ? 'Retry opening plugin'
+                            : assignmentReplaced
+                            ? 'Refresh assignment'
                             : 'Retry connection',
                       ),
                     ),
@@ -1857,6 +1994,29 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   if (view != null) ...[
                     if (configureFirst) configuration(view),
                     panel(statusTitle, [
+                      if (assignmentReplaced) ...[
+                        Text(
+                          'Assignment replaced',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        if (_currentVpsRun case final observation?) ...[
+                          const SizedBox(height: 8),
+                          ..._vpsRunFacts(observation.run, compact: true),
+                          Text(
+                            'Last viewed: ${_displayTime(observation.viewedAt)}',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ] else
+                          const Text(
+                            'This Capsule no longer owns the VPS run. View the current run without starting a new one.',
+                          ),
+                        if (view['host_connection']['saved'] == true &&
+                            widget.manageVps != null) ...[
+                          const SizedBox(height: 8),
+                          currentVpsRunButton(),
+                        ],
+                        const SizedBox(height: 12),
+                      ],
                       if (confirmedStopped)
                         Text(
                           'Automation stopped $stopDestination',
@@ -1871,11 +2031,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ),
                         const SizedBox(height: 12),
                       ],
-                      if (_observationUnavailable) ...[
+                      if (_observationUnavailable && !assignmentReplaced) ...[
                         Text(
-                          assignmentReplaced
-                              ? 'Assignment replaced'
-                              : 'Stale data',
+                          'Stale data',
                           style: theme.textTheme.titleMedium?.copyWith(
                             color: colors.error,
                           ),
@@ -1883,9 +2041,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         Text(switch (connectionHealth) {
                           'not_started' =>
                             'No assignment is running here. You can clear the saved assignment.',
-                          'replaced' =>
-                            'This Capsule’s saved assignment is no longer current on the VPS. '
-                                'Open the current assignment on the device that started it to see its status and last cycle.',
                           _ =>
                             'Current VPS status is unavailable. The VPS may continue running while the app is disconnected.',
                         }),
@@ -1903,7 +2058,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             'not confirmed the stop. Retry Stop on VPS.',
                           ),
                         ),
-                      if (_edited) ...[
+                      if (_edited && !assignmentReplaced) ...[
                         Text(
                           'Changes not applied. The observation below uses the previous settings.',
                           style: TextStyle(color: colors.primary),
@@ -1912,20 +2067,21 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       ],
                       if (_supportsExecution &&
                           view['host_connection'] is Map) ...[
-                        Text(
-                          switch (view['host_connection']['target']) {
-                            'vps' =>
-                              _observationUnavailable
-                                  ? 'Last known location: VPS ${view['host_connection']['host'] ?? ''}'
-                                  : 'Execution location: VPS ${view['host_connection']['host'] ?? ''}',
-                            'local' => 'Execution location: This device',
-                            _ => 'Execution location unavailable',
-                          },
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            color: colors.primary,
-                            fontWeight: FontWeight.w600,
+                        if (!assignmentReplaced)
+                          Text(
+                            switch (view['host_connection']['target']) {
+                              'vps' =>
+                                _observationUnavailable
+                                    ? 'Last known location: VPS ${view['host_connection']['host'] ?? ''}'
+                                    : 'Execution location: VPS ${view['host_connection']['host'] ?? ''}',
+                              'local' => 'Execution location: This device',
+                              _ => 'Execution location unavailable',
+                            },
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              color: colors.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
-                        ),
                         if (view['host_connection']['target'] == 'local') ...[
                           const SizedBox(height: 6),
                           const Text(
@@ -1998,18 +2154,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                       : 'Connect VPS',
                                 ),
                               ),
-                              if (view['host_connection']['saved'] == true &&
+                              if (!assignmentReplaced &&
+                                  view['host_connection']['saved'] == true &&
                                   widget.manageVps != null)
-                                OutlinedButton(
-                                  key: const ValueKey(
-                                    'workspace-current-vps-run',
-                                  ),
-                                  onPressed:
-                                      _busy || _choosing
-                                          ? null
-                                          : _manageCurrentVpsRun,
-                                  child: const Text('Current VPS run'),
-                                ),
+                                currentVpsRunButton(),
                             ],
                           ),
                         ],
@@ -2078,7 +2226,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             )) ...[
                           const SizedBox(height: 14),
                           const Text(
-                            'Start replaces the VPS runner with this package and the selected settings. Already accepted service actions remain in effect.',
+                            'Start replaces the VPS runner with this package. Already accepted service actions remain in effect.',
                           ),
                         ],
                       ],
@@ -2119,7 +2267,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           const Text('No completed cycle reported by the VPS.'),
                       ],
                       const SizedBox(height: 16),
-                      if (view['summary'] is String &&
+                      if (!assignmentReplaced &&
+                          view['summary'] is String &&
                           (view['summary'] as String).isNotEmpty) ...[
                         SelectableText(
                           view['summary'] as String,

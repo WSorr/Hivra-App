@@ -135,6 +135,13 @@ class PluginWorkspaceRuntime {
     );
   }
 
+  Future<Map<String, dynamic>?> readWorkspaceExecutionStatus(
+    WasmPluginRecord record,
+  ) async {
+    final control = await readWorkspaceExecution(record);
+    return control == null ? null : _executionStatus(control);
+  }
+
   /// Restore only host authority/timing. Provider availability must not be a
   /// prerequisite for bringing up the process that will retry observation.
   Future<void> resumeWorkspaceScheduling(WasmPluginRecord record) async {
@@ -762,6 +769,8 @@ class PluginWorkspaceRuntime {
           allowRemoteRecoveryBinding: approvedReplacement,
         );
         if (current?['revision'] != previous?['revision'] ||
+            (expectedRevision != null &&
+                current?['revision'] != expectedRevision) ||
             (expectedHandoffId != null &&
                 current?['handoff_id'] != expectedHandoffId)) {
           throw StateError('Execution authority changed during confirmation');
@@ -849,6 +858,11 @@ class PluginWorkspaceRuntime {
       // The target has not acknowledged adoption yet. A source-side snapshot
       // is neither a running-local status nor evidence of a running VPS.
       return {'execution': _executionPresentation(control, null)};
+    }
+    if (executionHost == 'vps' && revoke) {
+      // The persisted host revocation is the receipt. Rendering the package
+      // can fail after a successful Stop and must not hide that transition.
+      return {'execution': _executionStatus(control)};
     }
     return runWorkspaceAction(record: record, action: 'open');
   }
@@ -1014,13 +1028,58 @@ class PluginWorkspaceRuntime {
     return withWorkspaceAuthority(owner, record, () async {
       final current = await _readExecution(record, owner, enforceHost: false);
       if (!_isStillOwnedBy(owner) ||
-          current?['executor'] != 'vps' ||
-          current?['executor_id'] != expected['executor_id'] ||
-          current?['package_digest'] != expected['package_digest'] ||
-          current?['handoff_id'] != expected['handoff_id']) {
+          !_matchesWorkspaceHandoff(current, expected)) {
         throw StateError('VPS assignment changed before acknowledgement');
       }
       return confirm();
+    });
+  }
+
+  static bool _matchesWorkspaceHandoff(
+    Map<String, dynamic>? current,
+    Map<String, dynamic> expected,
+  ) =>
+      current?['executor'] == 'vps' &&
+      current?['executor_id'] == expected['executor_id'] &&
+      current?['package_digest'] == expected['package_digest'] &&
+      current?['handoff_id'] == expected['handoff_id'];
+
+  /// Restore the preceding grant when Start was not sent or was rejected.
+  /// A newer Start, revocation or return supersedes this candidate.
+  Future<void> restoreUnappliedWorkspaceStart(
+    WasmPluginRecord record, {
+    required Map<String, dynamic> candidate,
+    required Map<String, dynamic>? previous,
+  }) async {
+    if (executionHost != 'local') throw StateError('Local custody is required');
+    final owner = candidate['owner'] as String;
+    final pluginId = record.pluginId!;
+    await withWorkspaceAuthority(owner, record, () async {
+      final current = await _readExecution(
+        record,
+        owner,
+        enforceHost: false,
+        allowRemoteRecoveryBinding: true,
+      );
+      if (!_matchesWorkspaceHandoff(current, candidate) ||
+          current?['revision'] != candidate['revision']) {
+        return;
+      }
+      final directory = await _fileStore.capsuleDirForHex(owner, create: false);
+      if (previous == null) {
+        await _fileStore.deletePluginState(directory, pluginId, _executionFile);
+      } else {
+        validateWorkspaceExecutionControl(previous, owner, pluginId);
+        await _fileStore.writePluginState(
+          directory,
+          pluginId,
+          _executionFile,
+          jsonEncode(previous),
+        );
+        if (_isStillOwnedBy(owner) && previous['executor'] != 'vps') {
+          await resumeWorkspaceScheduling(record);
+        }
+      }
     });
   }
 
@@ -1608,27 +1667,30 @@ class PluginWorkspaceRuntime {
     }
   }
 
+  Map<String, dynamic> _executionStatus(Map<String, dynamic> control) {
+    final active = workspaceExecutionIsActive(control);
+    final enabled = workspaceExecutionEnabled(control) && active;
+    return {
+      'mode': executionHost,
+      'enabled': enabled,
+      'active': active,
+      'running': enabled && control['scope']['action'] != null,
+      'revoked': control['revoked'] == true,
+      'revision': control['revision'],
+      if (executionHost == 'vps' && control['handoff_id'] is String)
+        'handoff_id': control['handoff_id'],
+      'expires_at_ms': control['expires_at_ms'],
+    };
+  }
+
   Map<String, dynamic> _executionPresentation(
     Map<String, dynamic> control,
     Map<String, dynamic>? observation,
   ) => {
-    'mode': executionHost,
-    'enabled':
-        workspaceExecutionEnabled(control) &&
-        workspaceExecutionIsActive(control),
-    'active': workspaceExecutionIsActive(control),
-    'running':
-        workspaceExecutionEnabled(control) &&
-        workspaceExecutionIsActive(control) &&
-        control['scope']['action'] != null,
+    ..._executionStatus(control),
     'access': control['version'] == 2 ? control['scope']['access'] : null,
     'scope': control['version'] == 2 ? control['scope'] : null,
     'credentials': control['credentials'] ?? const {},
-    'revoked': control['revoked'] == true,
-    'revision': control['revision'],
-    if (executionHost == 'vps' && control['handoff_id'] is String)
-      'handoff_id': control['handoff_id'],
-    'expires_at_ms': control['expires_at_ms'],
     'last_checked_at_ms': observation?['last_checked_at_ms'],
     'last_result': observation?['last_result'],
     'last_error': observation?['last_error'],
