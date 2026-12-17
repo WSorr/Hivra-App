@@ -19,6 +19,7 @@ import 'wasm_plugin_registry_service.dart';
 import 'wasm_plugin_source_catalog_service.dart';
 
 class PluginRuntimeModule extends PluginWorkspaceRuntime {
+  static final _startingVpsWorkspaces = <(String, String)>{};
   final WasmPluginSourceCatalogService sourceCatalog;
   final UiEventLogService uiLog;
   final CapsuleFileStore _fileStore;
@@ -683,49 +684,47 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
   }
 
-  @override
-  Future<Map<String, dynamic>> setWorkspaceExecution({
+  Future<Map<String, dynamic>> _startWorkspaceOnVps({
     required WasmPluginRecord record,
-    required bool enabled,
+    required Map<String, dynamic> selected,
     required int? expiresAtMs,
-    int? expectedRevision,
-    bool revoke = false,
-    Map<String, dynamic>? approvedScope,
-    Map<String, Map<String, String>>? credentialBindings,
-    Map<String, dynamic> settings = const {},
-    String? releaseToExecutorId,
-    String? expectedHandoffId,
-    Future<void> Function()? authorizeRelease,
+    required int? expectedRevision,
+    required Map<String, dynamic> approvedScope,
+    required Map<String, Map<String, String>>? credentialBindings,
+    required Map<String, dynamic> settings,
   }) async {
-    if (enabled && revoke) throw StateError('Start cannot revoke authority');
-    final owner = activeCapsuleRootHex();
-    if (owner == null) throw StateError('Open a Capsule first');
-    final grant = await super.readWorkspaceExecution(
-      record,
-      enforceHost: false,
-      allowRemoteRecoveryBinding: true,
-    );
-    var c = await _remote.connection(owner, record.pluginId!);
-    if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
-    final startsOnVps =
-        approvedScope?['start_action'] is String && c?['selected'] == true;
-    final previousPackage = _isPreviousPackageAssignment(record, grant);
-    if (enabled && previousPackage) {
-      if (!startsOnVps ||
-          c?['executor_id'] != grant?['executor_id'] ||
-          credentialBindings == null ||
-          expectedRevision != grant?['revision']) {
-        throw StateError(_updatedPackageStart);
-      }
-      // Check the assigned target before changing the retained grant.
-      await _requireExecutionControls({
-        ...c!,
-        'package_id': c['package_id'] ?? grant!['package_id'],
-        'package_digest': c['package_digest'] ?? grant!['package_digest'],
-      }, requireReplacement: true);
-      if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
+    final owner = selected['owner'] as String;
+    final key = (owner, record.pluginId!);
+    // Keep an unresolved Start from becoming the rollback point for another
+    // Start. Stop still takes the grant lease independently of the SSH call.
+    if (!_startingVpsWorkspaces.add(key)) {
+      throw StateError('A Start is already in progress for this workspace');
     }
-    if (enabled && startsOnVps) {
+    try {
+      final grant = await super.readWorkspaceExecution(
+        record,
+        ownerCapsuleHex: owner,
+        enforceHost: false,
+        allowRemoteRecoveryBinding: true,
+      );
+      if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
+      if (_isPreviousPackageAssignment(record, grant)) {
+        if (selected['executor_id'] != grant?['executor_id'] ||
+            credentialBindings == null ||
+            expectedRevision != grant?['revision']) {
+          throw StateError(_updatedPackageStart);
+        }
+        // Check the assigned target before changing the retained grant.
+        await _requireExecutionControls({
+          ...selected,
+          'package_id': selected['package_id'] ?? grant!['package_id'],
+          'package_digest':
+              selected['package_digest'] ?? grant!['package_digest'],
+        }, requireReplacement: true);
+        if (activeCapsuleRootHex() != owner) {
+          throw StateError('Capsule changed');
+        }
+      }
       if (credentialBindings == null &&
           expectedRevision != null &&
           expectedRevision != grant?['revision']) {
@@ -733,7 +732,6 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           'Start authority changed; reopen the current permissions',
         );
       }
-      final selected = c!;
       Future<void> confirmDestination() async {
         if (!mapEquals(
           selected,
@@ -765,6 +763,9 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         record,
         executorId: selected['executor_id'] as String,
       );
+      final candidate = Map<String, dynamic>.from(
+        checkpoint['execution'] as Map,
+      );
       final acknowledged = await _remote.ensurePackage(
         selected,
         record,
@@ -774,13 +775,15 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           await confirmDestination();
           final current = await super.readWorkspaceExecution(
             record,
+            ownerCapsuleHex: owner,
             enforceHost: false,
           );
           final installed = await registry.resolveRuntimeBinding(
             record.pluginId!,
           );
           if (activeCapsuleRootHex() != owner ||
-              current?['revision'] != checkpoint['execution']['revision'] ||
+              current?['revision'] != candidate['revision'] ||
+              current?['handoff_id'] != candidate['handoff_id'] ||
               current?['enabled'] != true ||
               current?['revoked'] == true ||
               installed.packageId != record.id ||
@@ -790,18 +793,70 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
             );
           }
         },
+        onUnapplied:
+            () => restoreUnappliedWorkspaceStart(
+              record,
+              candidate: candidate,
+              previous: grant,
+            ),
       );
-      c = await confirmWorkspaceHandoff(
+      final connection = await confirmWorkspaceHandoff(
         record,
-        Map<String, dynamic>.from(checkpoint['execution'] as Map),
+        candidate,
         () => _remote.rememberBinding(
           selected,
           acknowledged,
           digest: checkpoint['package_digest'] as String,
         ),
       );
-      await _requireExecutionControls(c, requireReplacement: true);
-      return runWorkspaceAction(record: record, action: 'open');
+      await _requireExecutionControls(connection, requireReplacement: true);
+      return await runWorkspaceAction(record: record, action: 'open');
+    } finally {
+      _startingVpsWorkspaces.remove(key);
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>> setWorkspaceExecution({
+    required WasmPluginRecord record,
+    required bool enabled,
+    required int? expiresAtMs,
+    int? expectedRevision,
+    bool revoke = false,
+    Map<String, dynamic>? approvedScope,
+    Map<String, Map<String, String>>? credentialBindings,
+    Map<String, dynamic> settings = const {},
+    String? releaseToExecutorId,
+    String? expectedHandoffId,
+    Future<void> Function()? authorizeRelease,
+  }) async {
+    if (enabled && revoke) throw StateError('Start cannot revoke authority');
+    final owner = activeCapsuleRootHex();
+    if (owner == null) throw StateError('Open a Capsule first');
+    var c = await _remote.connection(owner, record.pluginId!);
+    if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
+    if (enabled &&
+        approvedScope?['start_action'] is String &&
+        c?['selected'] == true) {
+      return _startWorkspaceOnVps(
+        record: record,
+        selected: c!,
+        expiresAtMs: expiresAtMs,
+        expectedRevision: expectedRevision,
+        approvedScope: approvedScope!,
+        credentialBindings: credentialBindings,
+        settings: settings,
+      );
+    }
+    final grant = await super.readWorkspaceExecution(
+      record,
+      ownerCapsuleHex: owner,
+      enforceHost: false,
+      allowRemoteRecoveryBinding: true,
+    );
+    if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
+    if (enabled && _isPreviousPackageAssignment(record, grant)) {
+      throw StateError(_updatedPackageStart);
     }
     if (grant?['executor'] == 'vps') {
       if (credentialBindings != null) {

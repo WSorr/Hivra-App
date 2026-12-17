@@ -4,6 +4,7 @@ import 'consensus_models.dart';
 
 const int pluginHostApiSchemaVersion = 1;
 const int workspaceHandoffRevocationControls = 6;
+const workspacePendingSetupPath = '.start-stage/changes.json';
 
 enum PluginHostApiStatus { executed, blocked, rejected }
 
