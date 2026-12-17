@@ -399,6 +399,7 @@ void main() {
       final fixture = await Fixture.create();
       addTearDown(fixture.close);
       final root = await fixture.home.createTemp('runner-');
+      expect((await Process.run('chmod', ['700', root.path])).exitCode, 0);
       final plugin = fixture.registry.record.pluginId!;
       final package = await _workspaceUpgradeArchive(
         fixture,
