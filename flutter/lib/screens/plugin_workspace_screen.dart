@@ -1615,6 +1615,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final execution = view?['execution'];
     final connectionHealth = view?['host_connection']?['health'];
     final assignmentReplaced = connectionHealth == 'replaced';
+    final lastObservedAt =
+        connectionHealth == 'unavailable'
+            ? view?['host_connection']?['last_observed_at_ms'] as int?
+            : null;
     final missingVpsChoices = _missingVpsChoices;
     final statusTitle =
         assignmentReplaced
@@ -1704,6 +1708,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final confirmedFields =
         (view?['host_connection']?['confirmed_fields'] as List? ?? const [])
             .cast<Map>();
+    final showSavedSettings =
+        connectionHealth == 'unavailable' && confirmedFields.isNotEmpty;
     final primaryFields = fields.where((f) => f['advanced'] != true).toList();
     final hasAdvanced =
         fields.any((f) => f['advanced'] == true) ||
@@ -1711,7 +1717,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             widget.connectVps != null &&
             view?['host_connection']?['saved'] == true);
     final showConfiguration =
-        primaryFields.isNotEmpty || hasAdvanced || confirmedFields.isNotEmpty;
+        primaryFields.isNotEmpty ||
+        hasAdvanced ||
+        confirmedFields.isNotEmpty && !showSavedSettings;
     final startInConfiguration =
         (primaryFields.isNotEmpty || fields.any(_isExternalChoice)) &&
                 widget.configureExecution != null &&
@@ -1815,24 +1823,29 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       child: Text(assignmentReplaced ? 'View current run' : 'Current VPS run'),
     );
 
+    List<Widget> confirmedSettings() => [
+      Text(
+        'Last confirmed settings (read only)',
+        style: theme.textTheme.labelLarge,
+      ),
+      const SizedBox(height: 8),
+      for (final field in confirmedFields)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Text('${field['label']}: ${field['value']}'),
+        ),
+      const SizedBox(height: 12),
+    ];
+
     final configurationTitle =
-        assignmentReplaced ? 'New assignment' : 'Configuration';
+        assignmentReplaced || showSavedSettings
+            ? 'New assignment'
+            : 'Configuration';
     Widget configuration(
       Map<String, dynamic> view,
     ) => panel(configurationTitle, [
-      if (fields.isEmpty && confirmedFields.isNotEmpty) ...[
-        Text(
-          'Last confirmed settings (read only)',
-          style: theme.textTheme.labelLarge,
-        ),
-        const SizedBox(height: 8),
-        for (final field in confirmedFields)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 4),
-            child: Text('${field['label']}: ${field['value']}'),
-          ),
-        const SizedBox(height: 12),
-      ],
+      if (fields.isEmpty && confirmedFields.isNotEmpty && !showSavedSettings)
+        ...confirmedSettings(),
       LayoutBuilder(
         builder: (context, constraints) {
           final columns =
@@ -2048,7 +2061,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           Text(
                             'Saved permission expired at ${_displayTime(expiry)}.',
                           ),
+                        if (lastObservedAt != null)
+                          Text(
+                            'Last confirmed VPS status: ${_displayTime(lastObservedAt)}',
+                            style: theme.textTheme.bodySmall,
+                          ),
                         const SizedBox(height: 12),
+                        if (showSavedSettings) ...confirmedSettings(),
                       ],
                       if (_revocationUnconfirmed)
                         const Padding(
@@ -2336,11 +2355,12 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           ],
                         ),
                       ], icon: Icons.shield_outlined),
-                    if (!_edited &&
-                        !_observationUnavailable &&
+                    if ((lastObservedAt != null ||
+                            !_edited && !_observationUnavailable) &&
                         ((view['rows'] as List).isNotEmpty ||
                             (view['details'] as String).isNotEmpty))
                       Card(
+                        key: const ValueKey('plugin-calculation-panel'),
                         margin: EdgeInsets.zero,
                         elevation: 0,
                         color: colors.surfaceContainerLow,

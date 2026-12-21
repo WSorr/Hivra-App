@@ -2386,7 +2386,25 @@ void main() {
       final serverFiles = await Fixture.create();
       try {
         await f.enable();
-        final local = f.runtime();
+        await f.changeGrant((grant) {
+          grant['settings'] = {'symbol': 'AVAX-USDT', 'zone_timeframe': '1h'};
+        });
+        final local = f.runtime(
+          workspaceFields: [
+            {
+              'id': 'symbol',
+              'label': 'Instrument',
+              'type': 'text',
+              'value': 'BTC-USDT',
+            },
+            {
+              'id': 'zone_timeframe',
+              'label': 'Zone timeframe',
+              'type': 'text',
+              'value': '4h',
+            },
+          ],
+        );
         final checkpoint = await local.releaseWorkspaceToVps(
           f.registry.record,
           executorId: 'e' * 64,
@@ -2512,6 +2530,7 @@ void main() {
         var removeDuringReturn = false;
         var observation = 'replaced';
         const observationError = 'Test observation unavailable';
+        var orderStatus = 'Pending';
         final unused = UnusedWorkspacePorts();
         final remote = PluginWorkspaceRemoteService(
           files: f.files,
@@ -2536,7 +2555,16 @@ void main() {
                 'runner': {'state': 'running', 'execution_controls': 6},
                 'view':
                     observation == 'ready'
-                        ? {...presentation(), 'title': 'Fresh VPS view'}
+                        ? {
+                          ...presentation(),
+                          'title': 'Fresh VPS view',
+                          'summary': 'AVAX-USDT · 1H',
+                          'columns': ['Order', 'Status'],
+                          'rows': [
+                            ['limit-1', orderStatus],
+                          ],
+                          'details': 'Current VPS orders',
+                        }
                         : null,
                 if (observation == 'unobserved')
                   'observation_error': observationError,
@@ -2562,13 +2590,18 @@ void main() {
         final retainedWorkspace = await f.state();
         f.newSchema = true;
         f.requestOnOpen = true;
-        for (final (scenario, health) in const [
-          ('replaced', 'replaced'),
-          ('legacy', 'unavailable'),
-          ('unobserved', 'unavailable'),
-          ('ready', 'running'),
+        for (final (scenario, health, retainedOrder) in const [
+          ('legacy', 'unavailable', null),
+          ('ready', 'running', 'Pending'),
+          ('legacy', 'unavailable', 'Pending'),
+          ('unobserved', 'unavailable', 'Pending'),
+          ('ready', 'running', 'Filled'),
+          ('legacy', 'unavailable', 'Filled'),
+          ('replaced', 'replaced', null),
+          ('legacy', 'unavailable', null),
         ]) {
           observation = scenario;
+          if (scenario == 'ready') orderStatus = retainedOrder!;
           calls.clear();
           final view = await module.runWorkspaceAction(
             record: f.registry.record,
@@ -2591,6 +2624,30 @@ void main() {
           );
           if (scenario != 'ready') {
             expect(view['execution']['running'], isFalse);
+          }
+          if (health == 'unavailable') {
+            final fields = view['host_connection']['confirmed_fields'] as List;
+            expect(
+              {for (final field in fields) field['label']: field['value']},
+              {'Instrument': 'AVAX-USDT', 'Zone timeframe': '1h'},
+            );
+            expect(
+              view['host_connection']['last_observed_at_ms'],
+              retainedOrder == null ? isNull : isA<int>(),
+            );
+            expect(
+              view['summary'],
+              retainedOrder == null ? '' : 'AVAX-USDT · 1H',
+            );
+          }
+          if (retainedOrder != null) {
+            expect(view['columns'], ['Order', 'Status']);
+            expect(view['rows'], [
+              ['limit-1', retainedOrder],
+            ]);
+            expect(view['details'], 'Current VPS orders');
+          } else {
+            expect(view['rows'], isEmpty);
           }
           expect(calls, ['status']);
           expect(await f.state(), retainedWorkspace);
@@ -5972,14 +6029,50 @@ void main() {
     testWidgets(
       'a saved VPS workspace retries a disconnected status (cold: $startsDisconnected)',
       (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1000, 1000));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
         final actions = <String>[];
         var statusReads = 0;
         var health = startsDisconnected ? 'unavailable' : 'running';
+        var fillStatus = 'Pending';
         Map<String, dynamic> view() => {
           ...presentation(),
+          'title': 'Saint Julia',
           'message': 'Last processed close: 16:40 UTC',
+          'summary':
+              health == 'running' ||
+                      health == 'unavailable' && !startsDisconnected
+                  ? 'AVAX-USDT · 1H'
+                  : '',
+          'fields': [
+            {
+              'id': 'detection_length',
+              'type': 'integer',
+              'label': 'Detection length',
+              'value': 8,
+            },
+          ],
+          'columns': ['Order', 'Status'],
+          'rows': [
+            if (health == 'running' ||
+                health == 'unavailable' && !startsDisconnected)
+              ['BUY 5.415', fillStatus],
+          ],
+          'details_title': 'Orders and protection',
           'execution': {'mode': 'vps', 'running': health == 'running'},
-          'host_connection': {'target': 'vps', 'health': health, 'saved': true},
+          'host_connection': {
+            'target': 'vps',
+            'health': health,
+            'saved': true,
+            if (health == 'unavailable') ...{
+              'confirmed_fields': [
+                {'label': 'Instrument', 'value': 'AVAX-USDT'},
+                {'label': 'Zone timeframe', 'value': '1h'},
+                {'label': 'Detection length', 'value': 8},
+              ],
+              if (!startsDisconnected) 'last_observed_at_ms': 1793750978108,
+            },
+          },
         };
         await tester.pumpWidget(
           MaterialApp(
@@ -6005,13 +6098,36 @@ void main() {
           expect(statusReads, greaterThanOrEqualTo(1));
         }
         expect(find.text('Stale data'), findsOneWidget);
+        expect(find.text('Instrument: AVAX-USDT'), findsOneWidget);
+        expect(find.text('Zone timeframe: 1h'), findsOneWidget);
+        expect(find.text('Detection length: 8'), findsOneWidget);
+        expect(find.textContaining('Automatic cycle enabled.'), findsNothing);
+        if (startsDisconnected) {
+          expect(find.text('Orders and protection'), findsNothing);
+        } else {
+          expect(
+            find.textContaining('Last confirmed VPS status'),
+            findsOneWidget,
+          );
+          await tester.tap(find.text('Orders and protection'));
+          await tester.pumpAndSettle();
+          expect(find.text('BUY 5.415'), findsOneWidget);
+          expect(find.text('Pending'), findsOneWidget);
+        }
         final beforeRecovery = statusReads;
         health = 'running';
+        fillStatus = 'Filled';
         await tester.pump(const Duration(minutes: 1));
         await tester.pumpAndSettle();
         expect(statusReads, greaterThan(beforeRecovery));
         expect(find.text('Stale data'), findsNothing);
         expect(find.text('Last processed close: 16:40 UTC'), findsOneWidget);
+        if (startsDisconnected) {
+          await tester.tap(find.text('Orders and protection'));
+          await tester.pumpAndSettle();
+        }
+        expect(find.text('Filled'), findsOneWidget);
+        expect(find.text('Pending'), findsNothing);
         expect(actions, ['open']);
 
         health = 'replaced';
@@ -6019,6 +6135,7 @@ void main() {
         await tester.pumpAndSettle();
         final afterReplacement = statusReads;
         expect(find.text('Assignment replaced'), findsOneWidget);
+        expect(find.text('BUY 5.415'), findsNothing);
         await tester.pump(const Duration(minutes: 2));
         expect(statusReads, afterReplacement);
         expect(actions, ['open']);

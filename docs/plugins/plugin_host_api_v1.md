@@ -608,8 +608,12 @@ Its historical package may still be removed from the installed inventory.
   pending observations. Explicit package results and failures remain visible as
   the last action across timer ticks and app resume. Refresh status, reopening
   and Start resume workflow observation. Edits survive status refresh, and
-  failed observations label the saved workspace as stale. Cached status
-  messages are hidden until an observation succeeds.
+  failed observations label the saved workspace as stale. For a disconnected
+  VPS assignment, the view shows the saved grant settings and the last
+  confirmed order rows and details received in this app session for that
+  assignment. Those observations disappear when the assignment is replaced.
+  Bound status reads retry through a disconnection. Current permission and
+  workflow status messages return after a successful observation.
   Current execution location and the existing device/VPS controls appear before
   Start. The Start label and its existing permission form name the intended
   destination. A selected VPS is the next Start target, not evidence that
