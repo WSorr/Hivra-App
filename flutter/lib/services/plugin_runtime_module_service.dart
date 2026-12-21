@@ -20,6 +20,15 @@ import 'wasm_plugin_source_catalog_service.dart';
 
 class PluginRuntimeModule extends PluginWorkspaceRuntime {
   static final _startingVpsWorkspaces = <(String, String)>{};
+  static const _vpsAssignmentFields = [
+    'executor',
+    'executor_id',
+    'package_id',
+    'package_digest',
+    'handoff_id',
+    'revision',
+  ];
+  final _vpsStatusReads = <(String, String), _VpsStatusRead>{};
   final WasmPluginSourceCatalogService sourceCatalog;
   final UiEventLogService uiLog;
   final CapsuleFileStore _fileStore;
@@ -363,25 +372,28 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
 
   Future<List<Map<String, dynamic>>> _confirmedFields(
     WasmPluginRecord record,
-    Map settings,
-  ) async {
-    // Only the owner's Start supplies values. The package may supply captions
-    // without enabling its editing controls or inheriting execution access.
-    final labels = <String, String>{};
-    try {
-      final local = await super.runWorkspaceAction(
-        record: record,
-        action: 'open',
-        readOnly: true,
-      );
-      for (final field in local['fields'] as List) {
-        labels[field['id'] as String] = field['label'] as String;
+    Map settings, {
+    List? localFields,
+  }) async {
+    if (localFields == null) {
+      try {
+        final local = await super.runWorkspaceAction(
+          record: record,
+          action: 'open',
+          readOnly: true,
+        );
+        localFields = local['fields'] as List;
+      } on Exception {
+        // The confirmed assignment remains readable without a local form.
+      } on StateError {
+        // An unavailable local presentation is not an unavailable VPS.
       }
-    } on Exception {
-      // The confirmed assignment remains readable without a local form.
-    } on StateError {
-      // An unavailable local presentation is not an unavailable VPS.
     }
+    // The grant supplies the values. The package only supplies their labels.
+    final labels = <String, String>{
+      for (final field in localFields ?? const [])
+        field['id'] as String: field['label'] as String,
+    };
     final result = <Map<String, dynamic>>[];
     for (final id in {...labels.keys, ...settings.keys}) {
       if (!settings.containsKey(id)) continue;
@@ -397,6 +409,25 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       });
     }
     return result;
+  }
+
+  _VpsStatusRead _beginVpsStatusRead(
+    (String, String) workspace,
+    Map<String, dynamic> grant,
+    Map<String, dynamic> connection,
+  ) {
+    final binding = {
+      for (final key in _vpsAssignmentFields) key: grant[key],
+      for (final key in const ['host', 'port', 'fingerprint'])
+        key: connection[key],
+    };
+    final previous = _vpsStatusReads[workspace];
+    final read = _VpsStatusRead(
+      binding,
+      mapEquals(previous?.binding, binding) ? previous?.lastConfirmed : null,
+    );
+    _vpsStatusReads[workspace] = read;
+    return read;
   }
 
   @override
@@ -424,6 +455,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       allowRemoteRecoveryBinding: true,
     );
     final c = await _remote.connection(owner, record.pluginId!);
+    final workspace = (owner, record.pluginId!);
     if (grant?['executor'] == 'vps') {
       final previousPackage = _isPreviousPackageAssignment(record, grant);
       final opening = action == 'open';
@@ -434,6 +466,11 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       if (connection == null && !previousPackage) {
         throw StateError('Assigned VPS is unavailable; no local fallback');
       }
+      final statusRead =
+          opening && !previousPackage && connection != null
+              ? _beginVpsStatusRead(workspace, grant, connection)
+              : null;
+      if (opening && statusRead == null) _vpsStatusReads.remove(workspace);
       Map<String, dynamic>? result;
       String? unavailable;
       if (connection == null) {
@@ -480,6 +517,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
             }
             unavailable = state as String;
           } else if (result['view'] is! Map ||
+              (opening && result['observation_error'] != null) ||
               (previousPackage && result['view']['execution'] is! Map)) {
             throw StateError(
               'VPS observation unavailable; its lifecycle is not verified',
@@ -502,34 +540,33 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       } else {
         view = Map<String, dynamic>.from(result!['view'] as Map);
       }
+      final disconnected = unavailable == 'unavailable' && !previousPackage;
       final confirmedFields =
           opening &&
-                  unavailable == null &&
                   !previousPackage &&
-                  result?['runner']?['state'] == 'running' &&
-                  result?['view']?['execution'] is Map &&
-                  (view['fields'] as List?)?.isEmpty == true &&
+                  (disconnected ||
+                      unavailable == null &&
+                          result?['runner']?['state'] == 'running' &&
+                          result?['view']?['execution'] is Map &&
+                          (view['fields'] as List?)?.isEmpty == true) &&
                   grant['scope']?['action'] != null &&
                   grant['settings'] is Map &&
                   (grant['settings'] as Map).isNotEmpty
-              ? await _confirmedFields(record, grant['settings'] as Map)
+              ? await _confirmedFields(
+                record,
+                grant['settings'] as Map,
+                localFields: disconnected ? view['fields'] as List : null,
+              )
               : const [];
       Map? observation;
-      if (opening && (unavailable == null || previousPackage)) {
+      if (opening) {
         final current = await super.readWorkspaceExecution(
           record,
           ownerCapsuleHex: owner,
           enforceHost: false,
           allowRemoteRecoveryBinding: true,
         );
-        if (![
-              'executor',
-              'executor_id',
-              'package_id',
-              'package_digest',
-              'handoff_id',
-              'revision',
-            ].every((key) => current?[key] == grant[key]) ||
+        if (!_vpsAssignmentFields.every((key) => current?[key] == grant[key]) ||
             !mapEquals(
               previousPackage ? c : connection,
               await _remote.connection(owner, record.pluginId!),
@@ -545,6 +582,32 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
               record.id) {
         throw StateError('Capsule or package changed');
       }
+      final health = unavailable ?? result!['runner']['state'];
+      ({int receivedAtMs, Map<String, dynamic> view})? retainedStatus;
+      // An older reply cannot overwrite or invalidate a newer observation.
+      if (statusRead != null &&
+          identical(_vpsStatusReads[workspace], statusRead)) {
+        switch (health) {
+          case 'running':
+            statusRead.lastConfirmed = (
+              receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+              view: {
+                for (final key in const [
+                  'summary',
+                  'columns',
+                  'rows',
+                  'details',
+                  'details_title',
+                ])
+                  key: view[key],
+              },
+            );
+          case 'unavailable':
+            retainedStatus = statusRead.lastConfirmed;
+          default:
+            _vpsStatusReads.remove(workspace);
+        }
+      }
       final remoteView = result?['view'];
       final remoteExecution =
           remoteView is Map ? remoteView['execution'] : null;
@@ -554,6 +617,8 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           (remoteExecution is! Map || remoteExecution['revoked'] != true);
       return {
         ...view,
+        if (disconnected) 'summary': '',
+        ...?retainedStatus?.view,
         if (previousPackage) ...{
           if (grant['settings'] is Map &&
               (view['actions'] as List).any(
@@ -600,8 +665,10 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           'host': connection?['host'],
           'port': connection?['port'],
           'saved': connection != null,
-          'health': unavailable ?? result!['runner']['state'],
+          'health': health,
           if (confirmedFields.isNotEmpty) 'confirmed_fields': confirmedFields,
+          if (retainedStatus != null)
+            'last_observed_at_ms': retainedStatus.receivedAtMs,
           if (previousPackage) 'package_updated': true,
           if (revocationUnconfirmed) 'revocation_unconfirmed': true,
           'observation_error': result?['observation_error'],
@@ -609,6 +676,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       };
     }
 
+    if (action == 'open') _vpsStatusReads.remove(workspace);
     final view = await super.runWorkspaceAction(
       record: record,
       action: action,
@@ -993,6 +1061,13 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     }
     return status;
   }
+}
+
+class _VpsStatusRead {
+  final Map<String, dynamic> binding;
+  ({int receivedAtMs, Map<String, dynamic> view})? lastConfirmed;
+
+  _VpsStatusRead(this.binding, this.lastConfirmed);
 }
 
 class PluginRuntimeModuleService {
