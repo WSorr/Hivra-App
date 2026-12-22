@@ -114,6 +114,12 @@ Capsule's SSH access and installs a native runtime only when none exists. It
 does not stop an existing process, upload a package or service credentials,
 change its binding, or end its grant. Runtime update is a separate explicit
 operation that preserves the current assignment's data and permission terms.
+The system service reports readiness after restoring the assignment and opening
+its control socket. A runtime update keeps the prior distribution and SSH
+control in reserve until the candidate reports ready. If startup fails, the
+installer restores and starts the prior distribution with the same assignment.
+The service supervisor restarts a failed process using the persisted assignment
+and its existing permission deadline.
 An explicit Start replaces the one managed runner with the current package and
 selected settings; the device that installed the previous runner is not a
 server owner. Existing server-authorized SSH keys may request a new Start,
@@ -473,8 +479,11 @@ current assignment it presents the package's latest atomic opaque checkpoint wit
 waiting for a workflow's state lease. It invokes `open` once with the current
 owner/package checks and grant metadata, but saves no returned state, dispatches
 no capability requests and does not arm scheduling. The package owns the view
-and observation age; this is not a fresh service reconciliation. An exact
-adoption replay uses only the authority lease, so recovering its lost
+and observation age; this is not a fresh service reconciliation.
+Concurrent viewers under the same grant share a single render in progress.
+Each later refresh can read a new checkpoint. The runner rechecks authority
+before returning the view and discards it if the grant changed during rendering.
+An exact adoption replay uses only the authority lease, so recovering its lost
 acknowledgement cannot delay custody operations behind a cycle. It never
 repeats Start, restores older state or renews access. Explicit Revoke and
 effectful actions still carry retained local revocation through the existing

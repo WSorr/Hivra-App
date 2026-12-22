@@ -14,6 +14,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Type=notify
 User=hivra-workspace
 Group=hivra-workspace
 StateDirectory=hivra-workspace
@@ -22,6 +23,7 @@ UMask=0077
 ExecStart=/opt/hivra-workspace/current/bin/hivra-workspace-runner serve /var/lib/hivra-workspace
 Restart=on-failure
 RestartSec=15
+TimeoutStartSec=30
 TimeoutStopSec=90
 MemoryMax=256M
 MemorySwapMax=0

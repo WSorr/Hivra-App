@@ -1035,44 +1035,44 @@ Future<void> _checkInstalledWasm(
     final invalid = jsonDecode(jsonEncode(start)) as Map<String, dynamic>;
     invalid['checkpoint']['execution']['handoff_id'] = '9' * 64;
     invalid['checkpoint']['execution']['settings']['symbol'] = 'invalid';
-    var refused = false;
-    try {
-      await WorkspaceRunner.setup(root, invalid);
-    } catch (_) {
-      refused = true;
+    Future<List<String?>> retainedState() async => [
+      await File('${root.path}/runner.json').readAsString(),
+      await File('${root.path}/credentials.json').readAsString(),
+      for (final name in [
+        'workspace-execution.v1.json',
+        'workspace.v1.json',
+        'external_effects.v1.json',
+      ])
+        await files.readPluginState(directory, record.pluginId!, name),
+    ];
+    final beforeRejectedStart = await retainedState();
+    for (final checkOnly in [true, false]) {
+      var refused = false;
+      try {
+        await WorkspaceRunner.setup(root, invalid, checkOnly: checkOnly);
+      } on StateError {
+        refused = true;
+      }
+      if (!refused || !_sameJson(await retainedState(), beforeRejectedStart)) {
+        throw StateError('Rejected Start changed the existing assignment');
+      }
     }
-    final ended =
-        jsonDecode(
-              (await files.readPluginState(
-                directory,
-                record.pluginId!,
-                'workspace-execution.v1.json',
-              ))!,
-            )
-            as Map;
-    if (!refused ||
-        ended['enabled'] != false ||
-        ended['revoked'] != true ||
-        !_sameJson(
-          jsonDecode(
-            (await files.readPluginState(
-              directory,
-              record.pluginId!,
-              'workspace.v1.json',
-            ))!,
-          ),
-          jsonDecode(beforeReplay!),
-        )) {
-      throw StateError(
-        'Failed Start revived authority or lost opaque evidence',
-      );
+    final stillRunning = await server.dispatch({
+      ...replaced,
+      'command': 'status',
+      'handoff_id': retainedGrant!['handoff_id'],
+    });
+    if (stillRunning['execution']?['running'] != true ||
+        stillRunning['view'] == null ||
+        writes != 0) {
+      throw StateError('Rejected Start left the existing run unavailable');
     }
     stdout.writeln(
-      'server replacement PASS: open position/exit released without effects, same/new instrument settings, retained dispatch identities, no stale replay, old control refused, failed Start revoked; no network',
+      'server replacement PASS: open position/exit released without effects, same/new instrument settings, retained dispatch identities, no stale replay, old control refused, rejected Start kept the running assignment; no network',
     );
     if (executable != null) {
       // Independent process/restart smoke starts from the original synthetic
-      // local grant, not the intentionally revoked replacement-failure case.
+      // local grant.
       await files.writePluginState(
         directory,
         record.pluginId!,

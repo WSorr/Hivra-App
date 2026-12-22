@@ -2969,6 +2969,49 @@ void main() {
     },
   );
 
+  test(
+    'concurrent VPS viewers share one render and refresh after it',
+    () async {
+      final fixture = await Fixture.create();
+      addTearDown(fixture.close);
+      final runtime = _StatusRuntime();
+      final binding = {
+        'owner': runtime.activeCapsuleRootHex(),
+        'plugin_id': fixture.registry.record.pluginId,
+        'package_id': fixture.registry.record.id,
+        'package_digest': fixture.registry.digest,
+        'executor_id': runtime.executionIdentity,
+      };
+      final runner = WorkspaceRunner(
+        root: fixture.home,
+        registry: fixture.registry,
+        binding: binding,
+        runtime: runtime,
+      );
+      final status = {...binding, 'command': 'status'};
+      final views = Future.wait([
+        runner.dispatch(status),
+        runner.dispatch({...status, 'handoff_id': runtime.grant['handoff_id']}),
+      ]);
+      try {
+        await runtime.concurrentReads.future.timeout(
+          const Duration(seconds: 2),
+        );
+        // Both authority reads have begun. Let their await continuations enter
+        // the render before opening the gate, without relying on elapsed time.
+        await Future<void>(() {});
+        expect(runtime.renders, 1);
+      } finally {
+        runtime.finishRender.complete();
+        await views;
+      }
+      final [owner, viewer] = await views;
+      expect(viewer['view'], owner['view']);
+      expect(viewer['handoff_id'], runtime.grant['handoff_id']);
+      expect((await runner.dispatch(status))['view'], {'render': 2});
+    },
+  );
+
   for (final change in ['replace', 'remove', 'owner', 'revoke']) {
     test('read-only presentation rechecks $change during rendering', () async {
       final f = await Fixture.create();
@@ -3018,6 +3061,7 @@ void main() {
     'connect',
     'bootstrap',
     'update',
+    'failedUpdate',
     'equalWithDuplicate',
     'equalWithRollback',
   ]) {
@@ -3062,10 +3106,14 @@ void main() {
         final bytes = GZipEncoder().encode(TarEncoder().encode(archive))!;
         final protected = <File, List<int>>{};
         final same = operation.startsWith('equal');
+        final update = operation == 'update' || operation == 'failedUpdate';
+        final failsReadiness = operation == 'failedUpdate';
+        final unit = File('${home.path}/service');
         if (operation != 'bootstrap') {
           await Directory('$base/current/bin').create(recursive: true);
           for (final path in [
             '$base/current/bin/hivra-workspace-runner',
+            '$base/current/hivra-workspace-runner.service',
             '$base/control',
             '$data/runner.json',
             '$data/credentials.json',
@@ -3081,6 +3129,10 @@ void main() {
             '$base/current/bin/hivra-workspace-runner',
             '$base/control',
           ]);
+          await File(
+            '$base/current/hivra-workspace-runner.service',
+          ).copy(unit.path);
+          if (failsReadiness) protected[unit] = await unit.readAsBytes();
         }
         if (same) {
           await Directory('$base/previous/bin').create(recursive: true);
@@ -3090,9 +3142,9 @@ void main() {
             protected[file] = await file.readAsBytes();
             await File('$base/previous/${item.key}').writeAsString(item.value);
           }
-          await File(
-            '${home.path}/service',
-          ).writeAsString(buildFiles['hivra-workspace-runner.service']!);
+          await unit.writeAsString(
+            buildFiles['hivra-workspace-runner.service']!,
+          );
           if (operation == 'equalWithRollback') {
             final library = File('$base/previous/bin/libhivra_ffi.so');
             await library.writeAsString('different rollback library');
@@ -3101,13 +3153,18 @@ void main() {
         }
         final keys = File('$ssh/authorized_keys');
         await keys.writeAsString('retained owner key\n');
+        if (failsReadiness) protected[keys] = await keys.readAsBytes();
         for (final entry
             in <String, String>{
               'id': 'if [ "\$1" = -u ]; then printf 0; fi',
               'uname':
                   'if [ "\$1" = -s ]; then printf Linux; else printf x86_64; fi',
               'flock': 'exit 0',
-              'systemctl': 'printf "%s\\n" "\$*" >> "\$HIVRA_TEST_CONTROL_LOG"',
+              'systemctl': '''
+printf '%s\\n' "\$*" >> "\$HIVRA_TEST_CONTROL_LOG"
+if [ "\$1" = start ] && grep -Fxq 'candidate runtime' '$base/current/bin/hivra-workspace-runner'; then
+  if [ '${failsReadiness ? 1 : 0}' = 1 ]; then exit 1; fi
+fi''',
               'useradd': 'exit 91',
               'runuser': 'exit 92',
               'sha256sum':
@@ -3127,7 +3184,7 @@ void main() {
                 sha256.convert(bytes).toString(),
                 'ssh-ed25519 AAAA hivra-workspace-${'f' * 64}',
                 'f' * 64,
-                reinstall: operation == 'update' || same,
+                reinstall: update || same,
                 includeArchive: withArchive,
               )
               .replaceAll('/opt/hivra-workspace', base)
@@ -3149,7 +3206,7 @@ void main() {
         }
 
         var result = await install(withArchive: false);
-        if (operation == 'bootstrap' || operation == 'update') {
+        if (operation == 'bootstrap' || update) {
           expect(result.exitCode, 0, reason: '${result.stderr}');
           expect(jsonDecode(result.stdout as String), {
             'archive_required': true,
@@ -3157,6 +3214,26 @@ void main() {
           expect(await calls.readAsString(), isEmpty);
           expect(Directory('$base/staging').existsSync(), isFalse);
           result = await install(withArchive: true);
+        }
+        if (failsReadiness) {
+          expect(result.exitCode, isNot(0));
+          expect(result.stdout, isEmpty);
+          expect(
+            (await calls.readAsLines()).where(
+              (call) => call.startsWith('start '),
+            ),
+            hasLength(2),
+          );
+          for (final file in protected.entries) {
+            expect(
+              await file.key.readAsBytes(),
+              file.value,
+              reason: file.key.path,
+            );
+          }
+          expect(Directory('$base/staging').existsSync(), isFalse);
+          expect(File('$base/current/control.next').existsSync(), isFalse);
+          return;
         }
         expect(result.exitCode, 0, reason: '${result.stderr}');
         expect(jsonDecode(result.stdout as String), {'connected': true});
@@ -7516,6 +7593,55 @@ class Registry extends WasmPluginRegistryService {
                     .toList(),
           )
           : throw StateError('Package removed');
+}
+
+class _StatusRuntime extends Fake implements PluginWorkspaceRuntime {
+  final concurrentReads = Completer<void>();
+  final finishRender = Completer<void>();
+  final grant = {'handoff_id': 'f' * 64, 'revision': 1, 'active': true};
+  int reads = 0;
+  int renders = 0;
+
+  @override
+  String activeCapsuleRootHex() => 'a' * 64;
+
+  @override
+  String get executionHost => 'vps';
+
+  @override
+  String get executionIdentity => 'e' * 64;
+
+  @override
+  Future<Map<String, dynamic>?> readWorkspaceExecution(
+    WasmPluginRecord record, {
+    bool enforceHost = true,
+    String? ownerCapsuleHex,
+    bool allowRemoteRecoveryBinding = false,
+  }) async => grant;
+
+  @override
+  Future<Map<String, dynamic>?> readWorkspaceExecutionStatus(
+    WasmPluginRecord record,
+  ) async {
+    if (++reads == 2) concurrentReads.complete();
+    return grant;
+  }
+
+  @override
+  Future<Map<String, dynamic>> runWorkspaceAction({
+    required WasmPluginRecord record,
+    required String action,
+    Map<String, dynamic> settings = const {},
+    bool readOnly = false,
+    Map<String, dynamic>? choiceAccess,
+    bool choiceAccessApproved = false,
+  }) async {
+    expect(action, 'open');
+    expect(readOnly, isTrue);
+    final render = ++renders;
+    await finishRender.future;
+    return {'render': render};
+  }
 }
 
 class Fixture {

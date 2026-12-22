@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
 
 import 'package:hivra_app/ffi/hivra_bindings.dart';
 import 'package:hivra_app/models/plugin_contract_ids.dart';
@@ -69,7 +72,11 @@ Future<void> main(List<String> args) async {
         phase = runner.startupPhase;
         rethrow;
       }
-      stdout.writeln('Workspace runner ready');
+      if (!shutdown.isCompleted) {
+        phase = 'service_readiness';
+        _notifyServiceReady();
+        stdout.writeln('Workspace runner ready');
+      }
       await shutdown.future;
     } finally {
       await runner.close();
@@ -85,6 +92,22 @@ Future<void> main(List<String> args) async {
     exitCode = 1;
   }
 }
+
+void _notifyServiceReady() {
+  if (!Platform.isLinux || Platform.environment['NOTIFY_SOCKET'] == null) {
+    return;
+  }
+  final notify = DynamicLibrary.open('libsystemd.so.0').lookupFunction<
+    Int32 Function(Int32, Pointer<Utf8>),
+    int Function(int, Pointer<Utf8>)
+  >('sd_notify');
+  final sent = using(
+    (arena) => notify(1, 'READY=1'.toNativeUtf8(allocator: arena)),
+  );
+  if (sent <= 0) throw StateError('Unable to declare workspace readiness');
+}
+
+typedef _GrantStamp = (Object?, Object?, Object?);
 
 class WorkspaceRunner {
   static const _socketName = 'runner.sock';
@@ -103,6 +126,7 @@ class WorkspaceRunner {
   ServerSocket? _server;
   final Set<Socket> _clients = {};
   final Set<Future<void>> _requests = {};
+  (_GrantStamp, Future<Map<String, dynamic>>)? _statusObservation;
   Future<void>? _closeFuture;
   bool _closing = false;
   String? _ownedRoot;
@@ -808,6 +832,37 @@ class WorkspaceRunner {
     }
   }
 
+  static _GrantStamp _grantStamp(Map<String, dynamic>? execution) => (
+    execution?['handoff_id'],
+    execution?['revision'],
+    execution?['active'],
+  );
+
+  Future<Map<String, dynamic>> _renderStatus(
+    WasmPluginRecord record,
+    _GrantStamp grant,
+  ) async {
+    if (_statusObservation case (final pendingGrant, final pendingView)) {
+      if (pendingGrant != grant) {
+        throw StateError('Workspace authorization changed during observation');
+      }
+      return pendingView;
+    }
+    // Concurrent viewers share one read of the package, outside the action
+    // lease. The result is discarded as soon as the render completes.
+    final view = runtime.runWorkspaceAction(
+      record: record,
+      action: 'open',
+      readOnly: true,
+    );
+    _statusObservation = (grant, view);
+    try {
+      return await view;
+    } finally {
+      _statusObservation = null;
+    }
+  }
+
   Future<Map<String, dynamic>> dispatch(Map<String, dynamic> request) async {
     if (_closing) throw StateError('Workspace runner is closing');
     final command = request['command'];
@@ -859,15 +914,15 @@ class WorkspaceRunner {
       case 'status':
         if (!byHandoff && request.length != 6) throw const FormatException();
         execution = await runtime.readWorkspaceExecutionStatus(record);
+        if (byHandoff && execution?['handoff_id'] != request['handoff_id']) {
+          return _unobservedAssignment(request, 'replaced');
+        }
+        final grant = _grantStamp(execution);
         try {
           // A fresh installation is not a second workspace. Until adoption,
           // health checks must not initialize package state and obstruct import.
           if (execution != null) {
-            view = await runtime.runWorkspaceAction(
-              record: record,
-              action: 'open',
-              readOnly: true,
-            );
+            view = await _renderStatus(record, grant);
           }
         } catch (_) {
           observationError =
@@ -876,6 +931,14 @@ class WorkspaceRunner {
         }
         // A permission change may have completed while the view was rendered.
         execution = await runtime.readWorkspaceExecutionStatus(record);
+        if (byHandoff && execution?['handoff_id'] != request['handoff_id']) {
+          return _unobservedAssignment(request, 'replaced');
+        }
+        if (grant != _grantStamp(execution)) {
+          view = null;
+          observationError =
+              'Workspace authorization changed during observation';
+        }
       case 'action':
         if (request.length != 8 ||
             request['action'] is! String ||
@@ -1195,14 +1258,17 @@ void _verifyTransportIdentity(Map<String, dynamic> input) {
 }
 
 Future<Map<String, dynamic>> _readMessage(Stream<List<int>> stream) async {
-  final bytes = <int>[];
+  final bytes = BytesBuilder(copy: false);
   await for (final chunk in stream.timeout(const Duration(seconds: 90))) {
     final end = chunk.indexOf(10);
-    bytes.addAll(end < 0 ? chunk : chunk.sublist(0, end));
-    if (bytes.length > 8 * 1024 * 1024) throw const FormatException();
+    final length = end < 0 ? chunk.length : end;
+    if (bytes.length + length > 8 * 1024 * 1024) {
+      throw const FormatException();
+    }
+    bytes.add(end < 0 ? chunk : chunk.sublist(0, end));
     if (end >= 0) break;
   }
-  final decoded = jsonDecode(utf8.decode(bytes));
+  final decoded = jsonDecode(utf8.decode(bytes.takeBytes()));
   if (decoded is! Map) throw const FormatException();
   return Map<String, dynamic>.from(decoded);
 }

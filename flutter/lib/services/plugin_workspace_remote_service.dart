@@ -973,20 +973,31 @@ install -d -m 700 -o hivra-workspace -g hivra-workspace "\$data"
 rm -rf "\$base/staging"
 mkdir -m 700 "\$base/staging"
 switched=0
+restore=0
+resume=0
 rollback() {
   result=\$?
-  if [ "\$result" != 0 ] && [ "\$switched" = 1 ] && [ -d /opt/hivra-workspace/previous ]; then
-    systemctl stop hivra-workspace-runner.service 2>/dev/null || true
-    rm -rf /opt/hivra-workspace/current
-    mv /opt/hivra-workspace/previous /opt/hivra-workspace/current
-    install -m 644 /opt/hivra-workspace/current/hivra-workspace-runner.service "\$unit"
-    systemctl daemon-reload
-    systemctl start hivra-workspace-runner.service || true
+  if [ "\$result" != 0 ]; then
+    if [ "\$switched" = 1 ]; then
+      systemctl stop hivra-workspace-runner.service 2>/dev/null || true
+      rm -rf "\$base/current"
+    fi
+    if [ "\$restore" = 1 ]; then
+      mv "\$base/previous" "\$base/current"
+      install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
+      systemctl daemon-reload
+    fi
+    if [ "\$resume" = 1 ] && [ -x "\$base/current/bin/hivra-workspace-runner" ]; then
+      systemctl reset-failed hivra-workspace-runner.service 2>/dev/null || true
+      systemctl start hivra-workspace-runner.service ||
+        printf '%s\\n' 'VPS could not resume the previous runtime' >&2
+    fi
   fi
   rm -rf /opt/hivra-workspace/staging
   exit "\$result"
 }
 trap rollback EXIT
+trap 'exit 1' HUP INT TERM
 base64 -d >"\$base/staging/runner.tar.gz" <<'HIVRA_ARCHIVE'
 ${payload == null ? '' : base64Encode(payload)}
 HIVRA_ARCHIVE
@@ -994,15 +1005,7 @@ printf '%s  %s\\n' '$digest' "\$base/staging/runner.tar.gz" | sha256sum -c - >/d
 tar -xzf "\$base/staging/runner.tar.gz" -C "\$base/staging" --no-same-owner
 rm "\$base/staging/runner.tar.gz"
 chmod 755 "\$base" "\$base/staging" "\$base/staging/bin" "\$base/staging/bin/hivra-workspace-runner"
-if [ -f "\$data/runner.json" ] || [ -f "\$data/$workspacePendingSetupPath" ]; then
-  systemctl stop hivra-workspace-runner.service
-fi
-rm -rf "\$base/previous"
-if [ -d "\$base/current" ]; then mv "\$base/current" "\$base/previous"; fi
-mv "\$base/staging" "\$base/current"
-switched=1
-install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
-cat >"\$base/control" <<'HIVRA_CONTROL'
+cat >"\$base/staging/control.next" <<'HIVRA_CONTROL'
 #!/bin/sh
 set -eu
 umask 077
@@ -1067,12 +1070,26 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
   *) exit 64 ;;
 esac
 HIVRA_CONTROL
-chmod 700 "\$base/control"
+chmod 700 "\$base/staging/control.next"
+if [ -f "\$data/runner.json" ] || [ -f "\$data/$workspacePendingSetupPath" ]; then
+  resume=1
+  systemctl stop hivra-workspace-runner.service
+fi
+rm -rf "\$base/previous"
+if [ -d "\$base/current" ]; then
+  mv "\$base/current" "\$base/previous"
+  restore=1
+fi
+mv "\$base/staging" "\$base/current"
+switched=1
+install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
 systemctl daemon-reload
 systemctl enable hivra-workspace-runner.service >/dev/null 2>&1
-if [ -f "\$data/runner.json" ] || [ -f "\$data/$workspacePendingSetupPath" ]; then
+if [ "\$resume" = 1 ]; then
   systemctl start hivra-workspace-runner.service
 fi
+mv -f "\$base/current/control.next" "\$base/control"
+trap - EXIT HUP INT TERM
 fi
 [ ! -L /root/.ssh ]
 install -d -m 700 /root/.ssh
