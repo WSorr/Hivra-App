@@ -740,23 +740,28 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     var port = _view?['host_connection']?['port']?.toString() ?? '22';
     var password = '';
     var connected = false;
-    if (!reinstall &&
-        !restoreAccess &&
-        _view?['host_connection']?['saved'] == true) {
-      setState(() => _busy = true);
+    if (reinstall ||
+        (!restoreAccess && _view?['host_connection']?['saved'] == true)) {
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
       try {
         await widget.connectVps!(
           host: host,
           port: int.parse(port),
           password: '',
           trustPeer: (_) async => false,
+          reinstall: reinstall,
         );
         connected = true;
-      } catch (_) {
+      } catch (error) {
         if (mounted) {
           setState(() {
             _error =
-                'Saved VPS connection was not acknowledged. Check server availability; no execution Start was granted.';
+                reinstall
+                    ? _describeError(error)
+                    : 'Saved VPS connection was not acknowledged. Check server availability; no execution Start was granted.';
             _actionResultVisible = true;
           });
         }
@@ -781,9 +786,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           vertical: 12,
                         ),
                         title: Text(
-                          reinstall
-                              ? 'Update VPS runtime'
-                              : restoreAccess
+                          restoreAccess
                               ? 'Restore VPS access'
                               : 'Connect your VPS',
                         ),
@@ -793,16 +796,13 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                reinstall
-                                    ? 'Update the Hivra runtime bundled with this Capsule. The existing assignment, permissions and package data are retained; an active assignment may resume after the service restart. Website and VPN are not changed. Root password is never saved.'
-                                    : restoreAccess
+                                restoreAccess
                                     ? 'Enter the correct VPS address, SSH port and root password. If execution is assigned to a VPS, a changed address must match its saved server fingerprint. A new assignment requires Start. Root password is never saved.'
                                     : 'Linux x86-64 with systemd. Connect prepares SSH access and installs a runtime only if none exists. It leaves the current assignment running. Start replaces the assignment with this package and your selected settings. Website and VPN are not changed. Root password is never saved.',
                               ),
                               const SizedBox(height: 16),
                               TextFormField(
                                 initialValue: host,
-                                readOnly: reinstall,
                                 decoration: const InputDecoration(
                                   labelText: 'VPS IP or hostname',
                                 ),
@@ -811,7 +811,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               ),
                               TextFormField(
                                 initialValue: port,
-                                readOnly: reinstall,
                                 decoration: const InputDecoration(
                                   labelText: 'SSH port',
                                 ),
@@ -844,9 +843,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                     ? null
                                     : () => Navigator.pop(context, true),
                             child: Text(
-                              reinstall
-                                  ? 'Update securely'
-                                  : restoreAccess
+                              restoreAccess
                                   ? 'Restore securely'
                                   : 'Connect securely',
                             ),
@@ -865,7 +862,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         host: host,
         port: int.parse(port),
         password: password,
-        reinstall: reinstall,
         trustPeer: (fingerprint) async {
           if (!mounted) return false;
           return await showDialog<bool>(

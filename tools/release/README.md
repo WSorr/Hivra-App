@@ -19,6 +19,13 @@ Hivra.
   `--verify-assets` checks that component; both app packagers verify its exact
   digest again inside their compiled artifact. Binary assets remain ignored by
   Git. Preparation does not rebuild the runner on macOS or Android.
+  For password-free VPS updates, sign the verified archive with the runtime
+  publisher's OpenSSH key using `ssh-keygen -Y sign -n
+  hivra-workspace-runner@hivra.space -f <publisher-key> <archive>`. Keep the
+  resulting `<archive>.sig` and a `RUNNER-SIGNERS` line of the form
+  `hivra-runtime ssh-ed25519 <public-key>` in the same artifact directory.
+  Preparation verifies the signature and embeds both files. VPS onboarding
+  pins the publisher once through authenticated owner access.
   It neither installs a VPS nor publishes a release. Capsule provisioning and
   a tested state handoff are required before exposing remote Start to users.
 - `derive_flutter_version.sh`: derives one monotonic cross-platform build
