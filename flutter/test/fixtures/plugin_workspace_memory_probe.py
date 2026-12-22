@@ -86,8 +86,13 @@ def main():
             os.chown(path, account.pw_uid, account.pw_gid)
             os.chmod(path, 0o700 if path.is_dir() else 0o600)
         binaries.mkdir(mode=0o755)
+        bin_dir = binaries / "bin"
+        bin_dir.mkdir(mode=0o755)
         for file in (executable, executable.parent / "libhivra_ffi.so"):
-            shutil.copy2(file, binaries / file.name)
+            shutil.copy2(file, bin_dir / file.name)
+        metadata = service.parent / "BUILD-METADATA.txt"
+        shutil.copy2(metadata, binaries / metadata.name)
+        source_commit = dict(line.split("=", 1) for line in metadata.read_text().splitlines())["source_commit"]
         allocator = binaries / "allocate.py"
         allocator.write_text("import time\nblocks=[]\nfor _ in range(64):\n"
                              " block=bytearray(8*1024*1024)\n"
@@ -98,7 +103,7 @@ def main():
         # comes directly from the same unit shipped inside the runner archive.
         unit_file.write_text(service.read_text() + "\n[Service]\nStateDirectory=\n"
                              f"StateDirectory={name}\nStateDirectoryMode=0700\nExecStart=\n"
-                             f"ExecStart={binaries / executable.name} serve {root}\n"
+                             f"ExecStart={bin_dir / executable.name} serve {root}\n"
                              f"ExecReload=/usr/bin/python3 {allocator}\n"
                              "PrivateNetwork=yes\nCPUQuota=25%\nTasksMax=64\nRuntimeMaxSec=90\n"
                              "InaccessiblePaths=-/var/lib/hivra-workspace -/var/www/hivra.space\n")
@@ -117,6 +122,7 @@ def main():
         run("systemctl", "start", unit)
         # A successful start must already expose the restored assignment.
         before_view = status(root, binding)
+        assert before_view["runner"]["source_commit"] == source_commit
         before = properties(unit)
         assert before["Type"] == "notify" and before["ActiveState"] == "active", before
         assert before["MemoryMax"] == "268435456", before
@@ -155,6 +161,7 @@ def main():
             raise AssertionError("Runner did not recover after contained memory exhaustion")
         assert oom_at is not None and int(current["NRestarts"]) > int(before["NRestarts"]), current
         assert snapshot(root) == durable, "OOM recovery changed durable state or authority"
+        assert after_view["runner"]["source_commit"] == source_commit
         for key in ("mode", "enabled", "running", "active", "revoked", "revision",
                     "expires_at_ms", "scope", "access", "credentials"):
             assert after_view["view"]["execution"][key] == before_view["view"]["execution"][key]
