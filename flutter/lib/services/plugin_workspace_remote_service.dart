@@ -29,6 +29,9 @@ class VpsStartRejected extends StateError {
 class PluginWorkspaceRemoteService {
   static const connectionFile = 'workspace-remote.v1.json';
   static const _archive = 'hivra-workspace-runner-linux-x64.tar.gz';
+  static const _runnerAssets = 'assets/workspace_runner';
+  static const _runnerSigners = '$_runnerAssets/RUNNER-SIGNERS';
+  static const _runnerSignature = '$_runnerAssets/$_archive.sig';
   final CapsuleFileStore files;
   final CapsuleScopedSecretVault vault;
   final WasmPluginRegistryService registry;
@@ -48,6 +51,7 @@ class PluginWorkspaceRemoteService {
     String command,
     List<int> input, {
     Future<void> Function()? authorizeDispatch,
+    Duration timeout = const Duration(seconds: 120),
   }) {
     validateConnection(c, c['owner'] as String, c['plugin_id'] as String);
     Future<String> dispatch(Future<String> Function() send) async {
@@ -59,7 +63,9 @@ class PluginWorkspaceRemoteService {
     return transport == null
         ? _withClient(
           c,
-          (client) => dispatch(() => _execute(client, command, input)),
+          (client) => dispatch(
+            () => _execute(client, command, input, timeout: timeout),
+          ),
         )
         : dispatch(() => transport(c, command, input));
   }
@@ -173,7 +179,7 @@ class PluginWorkspaceRemoteService {
           if (!stillOwned()) throw StateError('Capsule changed');
           await _save(c);
         });
-    if (password.isEmpty) {
+    if (password.isEmpty && !reinstall) {
       if (previous == null) {
         throw StateError('Connect this VPS with its owner credentials first');
       }
@@ -182,16 +188,61 @@ class PluginWorkspaceRemoteService {
       await saveConnection({...previous, 'selected': true});
       return;
     }
-    // Bootstrap a missing runtime or explicitly update it; Connect never installs
-    // a workspace package or changes an existing runner binding.
     final archive =
         (await rootBundle.load(
-          'assets/workspace_runner/$_archive',
+          '$_runnerAssets/$_archive',
         )).buffer.asUint8List();
-    final sums = await rootBundle.loadString(
-      'assets/workspace_runner/SHA256SUMS.txt',
-    );
+    final sums = await rootBundle.loadString('$_runnerAssets/SHA256SUMS.txt');
     final distribution = verifyDistribution(archive, sums);
+    final assets =
+        (await AssetManifest.loadFromAssetBundle(rootBundle)).listAssets();
+    if (password.isEmpty) {
+      if (previous == null || !stillOwned()) {
+        throw StateError('Connect the VPS for this workspace first');
+      }
+      if (!assets.contains(_runnerSignature)) {
+        throw StateError('This build has no signed VPS runtime update');
+      }
+      final signature =
+          (await rootBundle.load(_runnerSignature)).buffer.asUint8List();
+      if (signature.isEmpty || signature.length > 2048) {
+        throw StateError('Invalid VPS runtime update signature');
+      }
+      final result = _json(
+        await _exchange(
+          previous,
+          'update-runtime',
+          utf8.encode('${base64Encode(signature)}\n${base64Encode(archive)}\n'),
+          timeout: const Duration(minutes: 5),
+          authorizeDispatch:
+              () => saveAuthorized(() async {
+                if (!stillOwned() ||
+                    !mapEquals(previous, await connection(owner, pluginId))) {
+                  throw StateError('Saved VPS connection changed');
+                }
+              }),
+        ),
+      );
+      if (result['runtime_sha256'] != distribution.digest) {
+        throw StateError(switch (result['error']) {
+          'not_provisioned' => 'The VPS has no trusted runtime publisher',
+          'different_executor' =>
+            'Update from the Capsule that owns this VPS run',
+          'invalid_signature' =>
+            'The VPS could not verify the runtime release signature',
+          'service_changed' =>
+            'This release needs a new VPS service configuration',
+          _ => 'The VPS did not confirm the runtime update',
+        });
+      }
+      return;
+    }
+    // Initial owner access may install the runtime and enroll its publisher.
+    // Regular replacement uses the previously enrolled signer and saved key.
+    final updateSigner =
+        assets.contains(_runnerSigners)
+            ? (await rootBundle.loadString(_runnerSigners)).trim()
+            : null;
     final previousKey = previous == null ? null : await _key(previous);
     final String pem;
     if (previousKey != null) {
@@ -286,6 +337,7 @@ class PluginWorkspaceRemoteService {
           c['executor_id'] as String,
           payload: upload,
           reinstall: reinstall,
+          updateSigner: updateSigner,
         );
         return _json(
           await _execute(
@@ -787,6 +839,11 @@ if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
           'Update the VPS runtime to enable checked Start. The current run was not replaced.',
         );
       }
+      if (command == 'update-runtime' && session.exitCode == 64) {
+        throw StateError(
+          'The VPS is not provisioned for signed runtime updates',
+        );
+      }
       if (session.exitCode != 0 ||
           stdout.length > 8 * 1024 * 1024 ||
           errorBytes > 8192) {
@@ -891,6 +948,7 @@ if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
     String executorId, {
     bool reinstall = false,
     bool includeArchive = true,
+    String? updateSigner,
   }) {
     final distribution = verifyDistribution(archive, '$digest  $_archive');
     return _installationScript(
@@ -900,6 +958,7 @@ if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
       executorId,
       payload: includeArchive ? archive : null,
       reinstall: reinstall,
+      updateSigner: updateSigner,
     );
   }
 
@@ -910,6 +969,7 @@ if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
     String executorId, {
     required List<int>? payload,
     required bool reinstall,
+    required String? updateSigner,
   }) {
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(executorId) ||
         !RegExp(
@@ -917,6 +977,12 @@ if ! cmp -s "\$keys" "\$next"; then mv -f "\$next" "\$keys"; fi
         ).hasMatch(publicKey) ||
         !publicKey.endsWith(' hivra-workspace-$executorId')) {
       throw StateError('Invalid installation input');
+    }
+    if (updateSigner != null &&
+        !RegExp(
+          r'^hivra-runtime ssh-ed25519 [A-Za-z0-9+/]{68}$',
+        ).hasMatch(updateSigner)) {
+      throw StateError('Invalid VPS runtime publisher');
     }
     final keyLine =
         'restrict,command="/opt/hivra-workspace/control $executorId" $publicKey';
@@ -929,9 +995,14 @@ umask 077
 [ "\$(uname -s)" = Linux ] && [ "\$(uname -m)" = x86_64 ]
 command -v systemctl >/dev/null
 command -v runuser >/dev/null
-base=/opt/hivra-workspace
-data=/var/lib/hivra-workspace
-unit=/etc/systemd/system/hivra-workspace-runner.service
+$_runtimePaths
+$_runtimeActivation
+write_control() {
+  cat >"\$1" <<'HIVRA_CONTROL'
+$_controlScript
+HIVRA_CONTROL
+  chmod 700 "\$1"
+}
 for path in "\$base" "\$data"; do [ ! -L "\$path" ]; done
 mkdir -p "\$base"
 chmod 755 "\$base"
@@ -969,51 +1040,188 @@ elif [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -x "\$base/current/bin/hivra-workspac
   fi
 id hivra-workspace >/dev/null 2>&1 || useradd --system --home-dir "\$data" --shell /usr/sbin/nologin hivra-workspace
 install -d -m 700 -o hivra-workspace -g hivra-workspace "\$data"
-[ ! -L "\$base/staging" ] && [ ! -L "\$base/current" ] && [ ! -L "\$base/previous" ]
-rm -rf "\$base/staging"
-mkdir -m 700 "\$base/staging"
-switched=0
-restore=0
-resume=0
-rollback() {
-  result=\$?
-  if [ "\$result" != 0 ]; then
-    if [ "\$switched" = 1 ]; then
-      systemctl stop hivra-workspace-runner.service 2>/dev/null || true
-      rm -rf "\$base/current"
-    fi
-    if [ "\$restore" = 1 ]; then
-      mv "\$base/previous" "\$base/current"
-      install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
-      systemctl daemon-reload
-    fi
-    if [ "\$resume" = 1 ] && [ -x "\$base/current/bin/hivra-workspace-runner" ]; then
-      systemctl reset-failed hivra-workspace-runner.service 2>/dev/null || true
-      systemctl start hivra-workspace-runner.service ||
-        printf '%s\\n' 'VPS could not resume the previous runtime' >&2
-    fi
-  fi
-  rm -rf /opt/hivra-workspace/staging
-  exit "\$result"
-}
-trap rollback EXIT
-trap 'exit 1' HUP INT TERM
+prepare_runtime
 base64 -d >"\$base/staging/runner.tar.gz" <<'HIVRA_ARCHIVE'
 ${payload == null ? '' : base64Encode(payload)}
 HIVRA_ARCHIVE
 printf '%s  %s\\n' '$digest' "\$base/staging/runner.tar.gz" | sha256sum -c - >/dev/null
-tar -xzf "\$base/staging/runner.tar.gz" -C "\$base/staging" --no-same-owner
-rm "\$base/staging/runner.tar.gz"
-chmod 755 "\$base" "\$base/staging" "\$base/staging/bin" "\$base/staging/bin/hivra-workspace-runner"
-cat >"\$base/staging/control.next" <<'HIVRA_CONTROL'
+extract_runtime
+write_control "\$base/staging/control.next"
+activate_runtime 1
+fi
+${updateSigner == null ? '' : '''
+[ ! -L "\$base/runner-signers" ]
+if [ ! -f "\$base/runner-signers" ]; then
+  control=\$(mktemp "\$base/.control.XXXXXX")
+  signers=\$(mktemp "\$base/.signers.XXXXXX")
+  trap 'rm -f "\$control" "\$signers"' EXIT
+  write_control "\$control"
+  printf '%s\\n' '$updateSigner' >"\$signers"
+  mv -f "\$control" "\$base/control"
+  mv -f "\$signers" "\$base/runner-signers"
+  trap - EXIT
+fi
+'''}
+[ ! -L /root/.ssh ]
+install -d -m 700 /root/.ssh
+[ ! -L /root/.ssh/authorized_keys ]
+[ ! -L /root/.ssh/authorized_keys.hivra.next ]
+if [ ! -f /root/.ssh/authorized_keys ] ||
+   ! awk -v expected='$keyLine' -v marker='hivra-workspace-$executorId' '\$NF == marker { count++; exact = (\$0 == expected) } END { exit !(count == 1 && exact) }' /root/.ssh/authorized_keys; then
+  touch /root/.ssh/authorized_keys
+  awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
+  printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
+  chmod 600 /root/.ssh/authorized_keys.hivra.next
+  mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
+fi
+chmod 600 /root/.ssh/authorized_keys
+printf '%s\\n' '{"connected":true}'
+''';
+  }
+
+  static const _runtimePaths = '''
+base=/opt/hivra-workspace
+data=/var/lib/hivra-workspace
+unit=/etc/systemd/system/hivra-workspace-runner.service
+pending="\$data/$workspacePendingSetupPath"
+''';
+
+  static const _runtimeActivation = r'''
+prepare_runtime() {
+  [ ! -L "$base/staging" ] && [ ! -L "$base/current" ] && [ ! -L "$base/previous" ]
+  rm -rf "$base/staging"
+  mkdir -m 700 "$base/staging"
+  switched=0
+  restore=0
+  resume=0
+  install_unit=0
+  trap rollback_runtime EXIT
+  trap 'exit 1' HUP INT TERM
+}
+rollback_runtime() {
+  result=$?
+  if [ "$result" != 0 ]; then
+    if [ "$switched" = 1 ]; then
+      systemctl stop hivra-workspace-runner.service 2>/dev/null || true
+      rm -rf "$base/current"
+    fi
+    if [ "$restore" = 1 ]; then
+      mv "$base/previous" "$base/current"
+      if [ "$install_unit" = 1 ]; then
+        install -m 644 "$base/current/hivra-workspace-runner.service" "$unit"
+        systemctl daemon-reload
+      fi
+    fi
+    if [ "$resume" = 1 ] && [ -x "$base/current/bin/hivra-workspace-runner" ]; then
+      systemctl reset-failed hivra-workspace-runner.service 2>/dev/null || true
+      systemctl start hivra-workspace-runner.service ||
+        printf '%s\n' 'VPS could not resume the previous runtime' >&2
+    fi
+  fi
+  rm -rf "$base/staging"
+  exit "$result"
+}
+extract_runtime() {
+  archive="$base/staging/runner.tar.gz"
+  [ "$(wc -c <"$archive")" -le 16777216 ]
+  [ "$(tar -tzf "$archive" | LC_ALL=C sort)" = "$(printf '%s\n' ./ ./BUILD-METADATA.txt ./bin/ ./bin/hivra-workspace-runner ./bin/libhivra_ffi.so ./hivra-workspace-runner.service | LC_ALL=C sort)" ]
+  tar -tvzf "$archive" | awk 'substr($0,1,1) != "-" && substr($0,1,1) != "d" {exit 1}'
+  tar -xzf "$archive" -C "$base/staging" --no-same-owner --no-same-permissions
+  rm "$archive"
+  chmod 755 "$base/staging" "$base/staging/bin" "$base/staging/bin/hivra-workspace-runner"
+  chmod 644 "$base/staging/bin/libhivra_ffi.so"
+}
+activate_runtime() {
+  install_unit=$1
+  if [ -f "$data/runner.json" ] || [ -f "$pending" ]; then
+    resume=1
+    systemctl stop hivra-workspace-runner.service
+  fi
+  rm -rf "$base/previous"
+  if [ -d "$base/current" ]; then
+    mv "$base/current" "$base/previous"
+    restore=1
+  fi
+  mv "$base/staging" "$base/current"
+  switched=1
+  if [ "$install_unit" = 1 ]; then
+    install -m 644 "$base/current/hivra-workspace-runner.service" "$unit"
+    systemctl daemon-reload
+    systemctl enable hivra-workspace-runner.service >/dev/null 2>&1
+  fi
+  if [ "$resume" = 1 ]; then
+    systemctl start hivra-workspace-runner.service
+  fi
+  if [ "$install_unit" = 1 ]; then
+    mv -f "$base/current/control.next" "$base/control"
+  fi
+  trap - EXIT HUP INT TERM
+}
+''';
+
+  static const _signedRuntimeUpdate = r'''
+update_runtime() {
+  signers="$base/runner-signers"
+  if [ ! -f "$signers" ] || [ -L "$signers" ]; then
+    printf '%s\n' '{"error":"not_provisioned"}'
+    exit 0
+  fi
+  if [ ! -f "$data/runner.json" ] || [ -L "$data/runner.json" ] ||
+     ! grep -Fq '"executor_id":"'"$1"'"' "$data/runner.json"; then
+    printf '%s\n' '{"error":"different_executor"}'
+    exit 0
+  fi
+  prepare_runtime
+  payload="$base/staging/transfer"
+  signature="$base/staging/runner.sig"
+  archive="$base/staging/runner.tar.gz"
+  head -c 23000001 >"$payload"
+  [ "$(wc -c <"$payload")" -le 23000000 ]
+  {
+    IFS= read -r encoded
+    [ "${#encoded}" -le 2732 ]
+    printf '%s' "$encoded" | base64 -d >"$signature"
+    base64 -d >"$archive"
+  } <"$payload"
+  rm "$payload"
+  [ "$(wc -c <"$archive")" -le 16777216 ]
+  if ! ssh-keygen -Y verify -f "$signers" -I hivra-runtime \
+      -n hivra-workspace-runner@hivra.space -s "$signature" <"$archive" >/dev/null 2>&1; then
+    printf '%s\n' '{"error":"invalid_signature"}'
+    exit 0
+  fi
+  rm "$signature"
+  digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+  extract_runtime
+  # The publisher can replace code within the existing service sandbox.
+  # Service configuration and the root control program require owner access.
+  if ! cmp -s "$base/staging/hivra-workspace-runner.service" "$unit"; then
+    printf '%s\n' '{"error":"service_changed"}'
+    exit 0
+  fi
+  if cmp -s "$base/staging/BUILD-METADATA.txt" "$base/current/BUILD-METADATA.txt" &&
+     cmp -s "$base/staging/bin/hivra-workspace-runner" "$base/current/bin/hivra-workspace-runner" &&
+     cmp -s "$base/staging/bin/libhivra_ffi.so" "$base/current/bin/libhivra_ffi.so"; then
+    systemctl start hivra-workspace-runner.service
+  else
+    activate_runtime 0
+  fi
+  printf '{"runtime_sha256":"%s"}\n' "$digest"
+}
+''';
+
+  static const _controlScript = '''
 #!/bin/sh
 set -eu
 umask 077
+$_runtimePaths
+$_runtimeActivation
+$_signedRuntimeUpdate
 [ "\$#" = 1 ]
 case "\$1" in *[!0-9a-f]*|'') exit 64 ;; esac
 [ "\${#1}" = 64 ]
 case "\${SSH_ORIGINAL_COMMAND:-}" in
-  setup|setup-checked|uninstall)
+  setup|setup-checked|uninstall|update-runtime)
     exec 9>/opt/hivra-workspace/install.lock
     flock -n 9
     ;;
@@ -1056,6 +1264,9 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
     restart=1
     runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" "\$binary" setup "\$data" <"\$payload"
     ;;
+  update-runtime)
+    update_runtime "\$1"
+    ;;
   uninstall)
     grep -Fq '"executor_id":"'"\$1"'"' /var/lib/hivra-workspace/runner.json
     [ ! -L /opt/hivra-workspace/uninstall.next ]
@@ -1069,42 +1280,5 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
     ;;
   *) exit 64 ;;
 esac
-HIVRA_CONTROL
-chmod 700 "\$base/staging/control.next"
-if [ -f "\$data/runner.json" ] || [ -f "\$data/$workspacePendingSetupPath" ]; then
-  resume=1
-  systemctl stop hivra-workspace-runner.service
-fi
-rm -rf "\$base/previous"
-if [ -d "\$base/current" ]; then
-  mv "\$base/current" "\$base/previous"
-  restore=1
-fi
-mv "\$base/staging" "\$base/current"
-switched=1
-install -m 644 "\$base/current/hivra-workspace-runner.service" "\$unit"
-systemctl daemon-reload
-systemctl enable hivra-workspace-runner.service >/dev/null 2>&1
-if [ "\$resume" = 1 ]; then
-  systemctl start hivra-workspace-runner.service
-fi
-mv -f "\$base/current/control.next" "\$base/control"
-trap - EXIT HUP INT TERM
-fi
-[ ! -L /root/.ssh ]
-install -d -m 700 /root/.ssh
-[ ! -L /root/.ssh/authorized_keys ]
-[ ! -L /root/.ssh/authorized_keys.hivra.next ]
-if [ ! -f /root/.ssh/authorized_keys ] ||
-   ! awk -v expected='$keyLine' -v marker='hivra-workspace-$executorId' '\$NF == marker { count++; exact = (\$0 == expected) } END { exit !(count == 1 && exact) }' /root/.ssh/authorized_keys; then
-  touch /root/.ssh/authorized_keys
-  awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
-  printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
-  chmod 600 /root/.ssh/authorized_keys.hivra.next
-  mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
-fi
-chmod 600 /root/.ssh/authorized_keys
-printf '%s\\n' '{"connected":true}'
 ''';
-  }
 }

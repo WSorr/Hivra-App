@@ -113,7 +113,11 @@ Selecting or connecting a VPS is not execution handoff. Connect registers the
 Capsule's SSH access and installs a native runtime only when none exists. It
 does not stop an existing process, upload a package or service credentials,
 change its binding, or end its grant. Runtime update is a separate explicit
-operation that preserves the current assignment's data and permission terms.
+operation that uses the saved, pinned VPS connection and the current
+assignment's executor key. The server verifies the bundled runner archive
+against the release signer enrolled during owner-authenticated provisioning.
+This operation replaces the runtime within the installed service definition
+and preserves the binding, permission terms, credentials and opaque checkpoint.
 The system service reports readiness after restoring the assignment and opening
 its control socket. A runtime update keeps the prior distribution and SSH
 control in reserve until the candidate reports ready. If startup fails, the
@@ -212,9 +216,12 @@ previously pinned fingerprint before password authentication. With local
 custody, the owner may also confirm a different server identity. A changed
 endpoint is saved after the server acknowledges access. Changing the server
 identity at a different endpoint clears its cached package binding. Restoration
-uses Connect's existing installer. **Update VPS runtime** targets the saved
-endpoint. Start verifies its selected connection before changing authority and
-uses that same connection for setup.
+uses Connect's existing installer. On a VPS without signed updates, the first
+owner-authenticated connection from a build containing the publisher installs
+the restricted control program and pins that publisher while preserving an
+existing runtime. **Update VPS runtime** thereafter uses that saved endpoint
+and accepts an archive signed by the pinned publisher. Start verifies its
+selected connection before changing authority and uses it for setup.
 
 A replaced device may also use the same authenticated `return` command with its
 original `handoff_id` to retrieve that Capsule/package's already sealed

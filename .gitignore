@@ -33,6 +33,8 @@ __pycache__/
 *.zip
 SHA256SUMS.txt
 /flutter/assets/workspace_runner/*.tar.gz
+/flutter/assets/workspace_runner/*.sig
+/flutter/assets/workspace_runner/RUNNER-SIGNERS
 /flutter/assets/workspace_runner/*.next
 
 # Local user exports and backups

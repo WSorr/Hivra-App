@@ -3062,6 +3062,7 @@ void main() {
     'bootstrap',
     'update',
     'failedUpdate',
+    'signedUpdate',
     'equalWithDuplicate',
     'equalWithRollback',
   ]) {
@@ -3088,28 +3089,52 @@ void main() {
               'source_dirty=0\nplatform=linux-x64\nworkspace_protocol=1\n'
               'rust=1.93.0\ndart=3.13.3\n',
         };
-        final archive =
-            Archive()
-              ..addFile(
-                ArchiveFile('./', 0, <int>[])
-                  ..isFile = false
-                  ..mode = 0x1ed,
-              )
-              ..addFile(
-                ArchiveFile('./bin/', 0, <int>[])
-                  ..isFile = false
-                  ..mode = 0x1ed,
-              );
-        for (final item in buildFiles.entries) {
-          archive.addFile(ArchiveFile.string('./${item.key}', item.value));
+        List<int> pack(Map<String, String> files) {
+          final archive =
+              Archive()
+                ..addFile(
+                  ArchiveFile('./', 0, <int>[])
+                    ..isFile = false
+                    ..mode = 0x1ed,
+                )
+                ..addFile(
+                  ArchiveFile('./bin/', 0, <int>[])
+                    ..isFile = false
+                    ..mode = 0x1ed,
+                );
+          for (final item in files.entries) {
+            archive.addFile(ArchiveFile.string('./${item.key}', item.value));
+          }
+          return GZipEncoder().encode(TarEncoder().encode(archive))!;
         }
-        final bytes = GZipEncoder().encode(TarEncoder().encode(archive))!;
+
+        final bytes = pack(buildFiles);
         final protected = <File, List<int>>{};
         final same = operation.startsWith('equal');
+        final signed = operation == 'signedUpdate';
+        final bootstrap = operation == 'bootstrap' || signed;
         final update = operation == 'update' || operation == 'failedUpdate';
         final failsReadiness = operation == 'failedUpdate';
         final unit = File('${home.path}/service');
-        if (operation != 'bootstrap') {
+        final publisher = '${home.path}/publisher';
+        String? signer;
+        if (signed) {
+          final key = await Process.run('ssh-keygen', [
+            '-q',
+            '-t',
+            'ed25519',
+            '-N',
+            '',
+            '-f',
+            publisher,
+          ]);
+          expect(key.exitCode, 0, reason: '${key.stderr}');
+          final public = (await File('$publisher.pub').readAsString()).split(
+            ' ',
+          );
+          signer = 'hivra-runtime ${public[0]} ${public[1]}';
+        }
+        if (!bootstrap) {
           await Directory('$base/current/bin').create(recursive: true);
           for (final path in [
             '$base/current/bin/hivra-workspace-runner',
@@ -3186,6 +3211,7 @@ fi''',
                 'f' * 64,
                 reinstall: update || same,
                 includeArchive: withArchive,
+                updateSigner: signer,
               )
               .replaceAll('/opt/hivra-workspace', base)
               .replaceAll('/var/lib/hivra-workspace', data)
@@ -3206,7 +3232,7 @@ fi''',
         }
 
         var result = await install(withArchive: false);
-        if (operation == 'bootstrap' || update) {
+        if (bootstrap || update) {
           expect(result.exitCode, 0, reason: '${result.stderr}');
           expect(jsonDecode(result.stdout as String), {
             'archive_required': true,
@@ -3242,6 +3268,118 @@ fi''',
           await keys.readAsString(),
           contains('hivra-workspace-${'f' * 64}'),
         );
+        if (signed) {
+          final control = File('$base/control');
+          final binding = File('$data/runner.json');
+          await binding.writeAsString(jsonEncode({'executor_id': 'f' * 64}));
+          final execution = File('$data/retained-grant');
+          await execution.writeAsString(
+            'original handoff, settings and expiry',
+          );
+          final credentials = File('$data/credentials.json');
+          await credentials.writeAsString('retained credential');
+          for (final file in [
+            control,
+            unit,
+            binding,
+            execution,
+            credentials,
+            keys,
+            File('$base/runner-signers'),
+          ]) {
+            protected[file] = await file.readAsBytes();
+          }
+          List<int> candidate({String? service}) => pack({
+            ...buildFiles,
+            'bin/hivra-workspace-runner': 'signed replacement',
+            if (service != null) 'hivra-workspace-runner.service': service,
+          });
+          Future<List<int>> sign(List<int> archive) async {
+            final file = File(
+              '${home.path}/update-${sha256.convert(archive)}.tar.gz',
+            );
+            await file.writeAsBytes(archive);
+            final signature = await Process.run('ssh-keygen', [
+              '-Y',
+              'sign',
+              '-n',
+              'hivra-workspace-runner@hivra.space',
+              '-f',
+              publisher,
+              file.path,
+            ]);
+            expect(signature.exitCode, 0, reason: '${signature.stderr}');
+            return File('${file.path}.sig').readAsBytes();
+          }
+
+          Future<Map<String, dynamic>> apply(
+            List<int> archive,
+            List<int> signature, {
+            String? executor,
+          }) async {
+            final process = await Process.start(
+              control.path,
+              [executor ?? 'f' * 64],
+              environment: {
+                'PATH': '${commands.path}:${Platform.environment['PATH']}',
+                'HIVRA_TEST_CONTROL_LOG': calls.path,
+                'SSH_ORIGINAL_COMMAND': 'update-runtime',
+              },
+            );
+            final output = process.stdout.transform(utf8.decoder).join();
+            final errors = process.stderr.transform(utf8.decoder).join();
+            process.stdin.writeln(base64Encode(signature));
+            process.stdin.writeln(base64Encode(archive));
+            await process.stdin.close();
+            expect(await process.exitCode, 0, reason: await errors);
+            return Map<String, dynamic>.from(jsonDecode(await output) as Map);
+          }
+
+          final before = await calls.readAsString();
+          final next = candidate();
+          final signature = await sign(next);
+          expect(await apply(next, signature, executor: '9' * 64), {
+            'error': 'different_executor',
+          });
+          final changedService = candidate(service: 'different systemd unit');
+          expect(await apply(changedService, signature), {
+            'error': 'invalid_signature',
+          });
+          expect(await apply(changedService, await sign(changedService)), {
+            'error': 'service_changed',
+          });
+          expect(await calls.readAsString(), before);
+          final receipt = {'runtime_sha256': sha256.convert(next).toString()};
+          expect(await apply(next, signature), receipt);
+          expect(await apply(next, signature), receipt);
+          expect(
+            await File(
+              '$base/current/bin/hivra-workspace-runner',
+            ).readAsString(),
+            'signed replacement',
+          );
+          expect(
+            await File(
+              '$base/previous/bin/hivra-workspace-runner',
+            ).readAsString(),
+            'candidate runtime',
+          );
+          expect(
+            (await calls.readAsLines()).where(
+              (call) => call.startsWith('stop '),
+            ),
+            hasLength(1),
+          );
+          for (final file in protected.entries) {
+            expect(
+              await file.key.readAsBytes(),
+              file.value,
+              reason: file.key.path,
+            );
+          }
+          expect(Directory('$base/staging').existsSync(), isFalse);
+          return;
+        }
         final serviceCalls = await calls.readAsString();
         if (operation == 'connect' || same) {
           expect(serviceCalls, isEmpty);
@@ -5028,6 +5166,7 @@ fi''',
     var savedHost = 'old.example';
     var savedPort = 22;
     var attempts = 0;
+    var updates = 0;
     final actions = <String>[];
     Widget workspace() => MaterialApp(
       home: PluginWorkspaceScreen(
@@ -5054,10 +5193,16 @@ fi''',
           required trustPeer,
           bool reinstall = false,
         }) async {
+          if (reinstall) {
+            expect(host, 'old.example');
+            expect(port, 22);
+            expect(password, isEmpty);
+            updates++;
+            return;
+          }
           expect(host, 'correct.example');
           expect(port, 2222);
           expect(password, 'synthetic-test-password');
-          expect(reinstall, isFalse);
           if (++attempts == 1) throw StateError('Access was not acknowledged');
           savedHost = host;
           savedPort = port;
@@ -5076,12 +5221,11 @@ fi''',
 
     await openForm('Advanced settings');
     await openForm('Update VPS runtime');
+    expect(updates, 1);
+    expect(find.byType(AlertDialog), findsNothing);
     final ip = find.widgetWithText(TextField, 'VPS IP or hostname');
     final port = find.widgetWithText(TextField, 'SSH port');
-    expect(tester.widget<TextField>(ip).readOnly, isTrue);
-    expect(tester.widget<TextField>(port).readOnly, isTrue);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
+    expect(ip, findsNothing);
 
     for (final action in ['Cancel', 'Restore securely', 'Restore securely']) {
       if (find.text('Restore VPS access').evaluate().isEmpty) {
@@ -5112,7 +5256,7 @@ fi''',
     await tester.pumpWidget(workspace());
     await tester.pumpAndSettle();
     expect(find.text('Use VPS correct.example'), findsOneWidget);
-    expect(actions, ['open', 'open', 'open']);
+    expect(actions, ['open', 'open', 'open', 'open']);
     await tester.pumpWidget(const SizedBox());
   });
 

@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ARCHIVE="hivra-workspace-runner-linux-x64.tar.gz"
+SIGNERS="RUNNER-SIGNERS"
 ASSETS="$ROOT/flutter/assets/workspace_runner"
 . "$ROOT/toolchains/hivra-baseline.conf"
 
@@ -60,6 +61,14 @@ verify_distribution() {
   for value in source_dirty=0 platform=linux-x64 workspace_protocol=1 "rust=$RUST_VERSION" "dart=$DART_VERSION"; do
     grep -Fxq "$value" <<< "$metadata" || return 1
   done
+  if [ -e "$directory/$ARCHIVE.sig" ] || [ -e "$directory/$SIGNERS" ]; then
+    [ -f "$directory/$ARCHIVE.sig" ] && [ ! -L "$directory/$ARCHIVE.sig" ] || return 1
+    [ -f "$directory/$SIGNERS" ] && [ ! -L "$directory/$SIGNERS" ] || return 1
+    [ "$(wc -c < "$directory/$ARCHIVE.sig")" -le 2048 ] || return 1
+    [[ "$(cat "$directory/$SIGNERS")" =~ ^hivra-runtime\ ssh-ed25519\ [A-Za-z0-9+/]{68}$ ]] || return 1
+    ssh-keygen -Y verify -f "$directory/$SIGNERS" -I hivra-runtime \
+      -n hivra-workspace-runner@hivra.space -s "$directory/$ARCHIVE.sig" < "$archive" >/dev/null
+  fi
 }
 
 case "${1:-}" in
@@ -76,10 +85,20 @@ case "${1:-}" in
     verify_distribution "$2" "$3"
     mkdir -p "$ASSETS"
     [ ! -L "$ASSETS" ] || exit 1
-    [ ! -L "$ASSETS/$ARCHIVE.next" ] && [ ! -L "$ASSETS/SHA256SUMS.txt.next" ] || exit 1
-    trap 'rm -f "$ASSETS/$ARCHIVE.next" "$ASSETS/SHA256SUMS.txt.next"' EXIT
+    for file in "$ARCHIVE" SHA256SUMS.txt "$ARCHIVE.sig" "$SIGNERS"; do
+      [ ! -L "$ASSETS/$file.next" ] || exit 1
+    done
+    trap 'rm -f "$ASSETS/$ARCHIVE.next" "$ASSETS/SHA256SUMS.txt.next" "$ASSETS/$ARCHIVE.sig.next" "$ASSETS/$SIGNERS.next"' EXIT
     cp "$2/$ARCHIVE" "$ASSETS/$ARCHIVE.next"
     printf '%s  %s\n' "$3" "$ARCHIVE" > "$ASSETS/SHA256SUMS.txt.next"
+    for file in "$ARCHIVE.sig" "$SIGNERS"; do
+      if [ -f "$2/$file" ]; then
+        cp "$2/$file" "$ASSETS/$file.next"
+        mv -f "$ASSETS/$file.next" "$ASSETS/$file"
+      else
+        rm -f "$ASSETS/$file"
+      fi
+    done
     mv -f "$ASSETS/$ARCHIVE.next" "$ASSETS/$ARCHIVE"
     mv -f "$ASSETS/SHA256SUMS.txt.next" "$ASSETS/SHA256SUMS.txt"
     printf '%s\n' "$3"
