@@ -130,6 +130,7 @@ class WorkspaceRunner {
   Future<void>? _closeFuture;
   bool _closing = false;
   String? _ownedRoot;
+  String? _sourceCommit;
   String startupPhase = 'private_directory';
 
   WorkspaceRunner({
@@ -758,6 +759,25 @@ class WorkspaceRunner {
       registry,
       runnerGeneration: processGeneration,
     );
+    final metadata = File(
+      '${File(Platform.resolvedExecutable).parent.parent.path}/BUILD-METADATA.txt',
+    );
+    try {
+      if (await FileSystemEntity.type(metadata.path, followLinks: false) ==
+              FileSystemEntityType.file &&
+          await metadata.length() <= 8192) {
+        _sourceCommit = RegExp(
+              r'^source_commit=([0-9a-f]{40})$',
+              multiLine: true,
+            )
+            .firstMatch(
+              utf8.decode(await metadata.readAsBytes(), allowMalformed: true),
+            )
+            ?.group(1);
+      }
+    } on FileSystemException {
+      // Build provenance is optional for deployments of the standalone binary.
+    }
   }
 
   Future<void> start() async {
@@ -1052,6 +1072,7 @@ class WorkspaceRunner {
         'state': 'running',
         'started_at_ms': _startedAt,
         'execution_controls': _executionControls,
+        if (_sourceCommit != null) 'source_commit': _sourceCommit,
       },
       'view': view,
       if (execution != null) 'execution': execution,

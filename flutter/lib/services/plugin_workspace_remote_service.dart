@@ -1129,7 +1129,7 @@ extract_runtime() {
   tar -xzf "$archive" -C "$base/staging" --no-same-owner --no-same-permissions
   rm "$archive"
   chmod 755 "$base/staging" "$base/staging/bin" "$base/staging/bin/hivra-workspace-runner"
-  chmod 644 "$base/staging/bin/libhivra_ffi.so"
+  chmod 644 "$base/staging/bin/libhivra_ffi.so" "$base/staging/BUILD-METADATA.txt"
 }
 activate_runtime() {
   install_unit=$1

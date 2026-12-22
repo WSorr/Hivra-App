@@ -122,6 +122,7 @@ The system service reports readiness after restoring the assignment and opening
 its control socket. A runtime update keeps the prior distribution and SSH
 control in reserve until the candidate reports ready. If startup fails, the
 installer restores and starts the prior distribution with the same assignment.
+Status includes the serving process's bundled source commit when available.
 The service supervisor restarts a failed process using the persisted assignment
 and its existing permission deadline.
 An explicit Start replaces the one managed runner with the current package and
