@@ -25,7 +25,7 @@ def run(*args):
 
 def properties(unit):
     return dict(line.split("=", 1) for line in run(
-        "systemctl", "show", unit, "-p", "MainPID", "-p", "NRestarts",
+        "systemctl", "show", unit, "-p", "Type", "-p", "MainPID", "-p", "NRestarts",
         "-p", "ActiveState", "-p", "Result", "-p", "MemoryMax",
         "-p", "MemorySwapMax", "-p", "OOMPolicy", "-p", "ControlGroup",
     ).splitlines())
@@ -103,16 +103,23 @@ def main():
                              "PrivateNetwork=yes\nCPUQuota=25%\nTasksMax=64\nRuntimeMaxSec=90\n"
                              "InaccessiblePaths=-/var/lib/hivra-workspace -/var/www/hivra.space\n")
         run("systemctl", "daemon-reload")
+        # A candidate that cannot load its assignment must fail the start job.
+        # Use the same binary and unit; only the disposable binding is absent.
+        config = root / "runner.json"
+        retained_config = config.with_suffix(".withheld")
+        config.rename(retained_config)
+        try:
+            rejected = subprocess.run(["systemctl", "start", unit], capture_output=True, timeout=40)
+            assert rejected.returncode != 0, "A runner without its binding claimed readiness"
+        finally:
+            run("systemctl", "stop", unit)
+            retained_config.rename(config)
+            run("systemctl", "reset-failed", unit)
         run("systemctl", "start", unit)
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                before_view = status(root, binding)
-                break
-            except (OSError, ValueError, AssertionError):
-                assert time.monotonic() < deadline, "Fixture runner did not start"
-                time.sleep(.1)
+        # A successful start must already expose the restored assignment.
+        before_view = status(root, binding)
         before = properties(unit)
+        assert before["Type"] == "notify" and before["ActiveState"] == "active", before
         assert before["MemoryMax"] == "268435456", before
         assert before["MemorySwapMax"] == "0" and before["OOMPolicy"] == "kill", before
         cgroup = Path("/sys/fs/cgroup") / before["ControlGroup"].lstrip("/")
@@ -155,6 +162,7 @@ def main():
         assert current["MemoryMax"] == "268435456" and current["MemorySwapMax"] == "0"
         print(json.dumps({"passed": True, "memory_max_bytes": int(current["MemoryMax"]),
                           "oom_policy": current["OOMPolicy"], "memory_events": events,
+                          "unready_start_rejected": True,
                           "systemd_oom_event_observed": OOM_EVENT,
                           "restart_count": int(current["NRestarts"]),
                           "recovery_seconds_after_oom": round(time.monotonic() - oom_at, 2),
