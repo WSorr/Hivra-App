@@ -371,6 +371,11 @@ A replacement process supplies a new identifier.
 Its absence means the generation is unknown. The generation identifies the
 executor and confers no permission to dispatch. The host sets
 `execution.preparing_start` during owner-authorized Start preparation.
+The owning VPS also supplies `execution.runner_assignment`, an opaque
+identifier for its handoff and permission revision. Packages can save it
+during Start and compare it after a process restart to determine whether
+the same assignment still owns their checkpoint. It changes for a new
+handoff or permission revision and does not authorize requests.
 
 The package returns `state`, `context`, `view`, and zero or one `requests`. The host
 adds the request's `id` to the result and invokes its exact continuation.
