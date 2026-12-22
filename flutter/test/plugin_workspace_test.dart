@@ -2786,6 +2786,17 @@ void main() {
         );
         expect(adopted!['handoff_id'], '8' * 64);
         expect(adopted['package_digest'], serverFiles.registry.digest);
+        final prepared = serverFiles.executionSeen.lastWhere(
+          (execution) => execution['preparing_start'] == true,
+        );
+        final assignment = prepared['runner_assignment'];
+        expect(assignment, matches(RegExp(r'^[0-9a-f]{64}$')));
+        await nextRuntime.runWorkspaceAction(
+          record: serverFiles.registry.record,
+          action: 'open',
+          readOnly: true,
+        );
+        expect(serverFiles.executionSeen.last['runner_assignment'], assignment);
         await nextRuntime.returnWorkspaceToLocal(serverFiles.registry.record);
         serverFiles.onInvoke = (action) async {
           if (action == 'begin_owner_workflow') {
@@ -2811,6 +2822,10 @@ void main() {
         );
         expect(failed!['revoked'], isTrue);
         expect(failed['enabled'], isFalse);
+        final rejected = serverFiles.executionSeen.lastWhere(
+          (execution) => execution['preparing_start'] == true,
+        );
+        expect(rejected['runner_assignment'], isNot(assignment));
         await nextRuntime.adoptWorkspaceFromLocal(
           record: serverFiles.registry.record,
           checkpoint: failedCheckpoint,

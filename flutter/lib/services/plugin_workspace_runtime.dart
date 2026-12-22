@@ -313,6 +313,17 @@ class PluginWorkspaceRuntime {
                 'runner_generation': _runnerGeneration(
                   (preparingControl ?? current)!,
                 ),
+              if (ownsExecution &&
+                  executionHost == 'vps' &&
+                  current?['handoff_id'] is String)
+                'runner_assignment':
+                    sha256
+                        .convert(
+                          utf8.encode(
+                            '${current!['handoff_id']}:${current['revision']}',
+                          ),
+                        )
+                        .toString(),
               if (preparingStart ||
                   preparingControl != null ||
                   saveStart != null)
