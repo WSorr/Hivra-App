@@ -114,7 +114,6 @@ def main():
         finally:
             run("systemctl", "stop", unit)
             retained_config.rename(config)
-            run("systemctl", "reset-failed", unit)
         run("systemctl", "start", unit)
         # A successful start must already expose the restored assignment.
         before_view = status(root, binding)
@@ -154,7 +153,7 @@ def main():
             time.sleep(.05)
         else:
             raise AssertionError("Runner did not recover after contained memory exhaustion")
-        assert oom_at is not None and int(current["NRestarts"]) >= 1, current
+        assert oom_at is not None and int(current["NRestarts"]) > int(before["NRestarts"]), current
         assert snapshot(root) == durable, "OOM recovery changed durable state or authority"
         for key in ("mode", "enabled", "running", "active", "revoked", "revision",
                     "expires_at_ms", "scope", "access", "credentials"):

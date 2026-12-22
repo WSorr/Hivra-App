@@ -239,9 +239,8 @@ package receives its own `workspace.start` action ID (carried as
 `scope.start_action`) with the new settings; service interpretation and recovery
 remain package-owned. Setup and resumption of an unacknowledged handoff converge in the same custody
 owner before package Start and scheduling. Replaying the same acknowledgement
-does not invoke Start again or overwrite progressed state. Failed package Start revokes its new
-grant; no previous execution resumes as a fallback. Native execution controls 4
-provide this replacement ability; older runners need the normal runtime update.
+keeps the existing grant and progressed state. Native execution controls 4
+provide package Start on replacement; older runners need the normal runtime update.
 Already accepted service actions are not cancelled by process replacement. The
 UI states this consequence before Start; no per-step product approval is added.
 
