@@ -57,6 +57,11 @@ suggest_next_tag() {
     printf '%s\n' v1.0.6-test10
     return
   fi
+  # Test 4 failed VPS cleanup acceptance and was retired before publication.
+  if [ "$latest" = v1.0.7-test3 ]; then
+    printf '%s\n' v1.0.7-test5
+    return
+  fi
   if [[ "$latest" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+)-test([0-9]+)$ ]]; then
     printf '%s-test%s\n' "${BASH_REMATCH[1]}" "$((BASH_REMATCH[2] + 1))"
     return
@@ -130,6 +135,11 @@ self_test() {
     die "self-test: Test 10 must follow published Test 8"
   if is_allowed_next_test_version v1.0.6-test8 v1.0.6-test9; then
     die "self-test: retired Test 9 must not be published"
+  fi
+  is_allowed_next_test_version v1.0.7-test3 v1.0.7-test5 ||
+    die "self-test: v1.0.7-test5 must follow published Test 3"
+  if is_allowed_next_test_version v1.0.7-test3 v1.0.7-test4; then
+    die "self-test: retired v1.0.7-test4 must not be published"
   fi
 
   echo "PASS: release version guard self-test"

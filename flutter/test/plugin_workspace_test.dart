@@ -1371,7 +1371,7 @@ void main() {
     });
   }
 
-  for (final authority in ['local', 'vps', 'corrupt']) {
+  for (final authority in ['local', 'vps', 'corrupt', 'return completed']) {
     test(
       'package removal uses execution authority rather than a saved VPS ($authority)',
       () async {
@@ -1420,20 +1420,24 @@ void main() {
           'workspace.v1.json',
           pending,
         );
+        final binding = {
+          'owner': f.owner,
+          'plugin_id': plugin,
+          'executor_id': 'e' * 64,
+          'package_id': 'old-server-package',
+          'package_digest': 'c' * 64,
+        };
         await f.files.writePluginState(
           dir,
           plugin,
           PluginWorkspaceRemoteService.connectionFile,
           jsonEncode({
-            'owner': f.owner,
-            'plugin_id': plugin,
-            'executor_id': 'e' * 64,
+            ...binding,
             'host': 'offline.example',
             'port': 22,
             'fingerprint': 'SHA256:${'A' * 43}',
             'selected': true,
-            'package_id': 'old-server-package',
-            'package_digest': 'c' * 64,
+            if (authority == 'return completed') 'removal': 'pending',
           }),
         );
         final calls = <String>[];
@@ -1445,7 +1449,7 @@ void main() {
                 expect(owners, {f.owner});
                 secretCleanup = true;
               };
-        final module = PluginRuntimeModule(
+        PluginRuntimeModule module() => PluginRuntimeModule(
           registry: registry,
           sourceCatalog: const WasmPluginSourceCatalogService(),
           pluginHostApi: f.runtime().pluginHostApi,
@@ -1459,18 +1463,44 @@ void main() {
             registry: registry,
             requestTransport: (_, command, _) async {
               calls.add(command);
+              if (authority == 'return completed') {
+                if (command == 'uninstall') {
+                  return jsonEncode({
+                    'ok': true,
+                    'result': {'binding': binding},
+                  });
+                }
+                expect(command, 'finish-uninstall');
+                if (calls.length == 2) throw const SocketException('Lost reply');
+                return '{"key_revoked":true}';
+              }
               throw StateError('VPS unavailable');
             },
           ),
         );
         if (authority == 'local') {
-          await module.removePlugin(f.registry.record);
+          await module().removePlugin(f.registry.record);
           expect(await registry.loadPlugins(), isEmpty);
           expect(secretCleanup, isTrue);
           expect(calls, isEmpty);
+        } else if (authority == 'return completed') {
+          await expectLater(
+            module().removePlugin(f.registry.record),
+            throwsA(isA<SocketException>()),
+          );
+          expect((await registry.loadPlugins()).single.removalPending, isFalse);
+          expect(secretCleanup, isFalse);
+          final connection = await f.files.readPluginState(
+            dir, plugin, PluginWorkspaceRemoteService.connectionFile,
+          );
+          expect(jsonDecode(connection!)['removal'], 'acknowledged');
+          await module().removePlugin(f.registry.record);
+          expect(calls, ['uninstall', 'finish-uninstall', 'finish-uninstall']);
+          expect(await registry.loadPlugins(), isEmpty);
+          expect(secretCleanup, isTrue);
         } else {
           await expectLater(
-            module.removePlugin(f.registry.record),
+            module().removePlugin(f.registry.record),
             throwsA(anything),
           );
           expect((await registry.loadPlugins()).single.removalPending, isFalse);
@@ -3352,7 +3382,7 @@ fi''',
             protected[file] = await file.readAsBytes();
           }
           await control.writeAsString(
-            '#!/bin/sh\npayload=$base/.start.payload\n',
+            '#!/bin/sh\npayload=\$base/.start.payload\n',
           );
           final beforeRestore = await calls.readAsString();
           final restored = await install(withArchive: false);
@@ -3533,6 +3563,20 @@ esac
                 'start hivra-workspace-runner.service',
               ]);
               if (iteration == 0) {
+                final executor = 'f' * 64;
+                final retainedKeys =
+                    'retained owner key\n'
+                    'ssh-ed25519 same-label hivra-workspace-$executor\n'
+                    'restrict,command="$base/control ${'e' * 64}" '
+                    'ssh-ed25519 second-device hivra-workspace-${'e' * 64}\n';
+                await keys.writeAsString(
+                  retainedKeys.substring('retained owner key\n'.length),
+                  mode: FileMode.append,
+                );
+                final before = await keys.readAsString();
+                final rejected = await runControl('finish-uninstall', '');
+                expect(rejected.exitCode, isNot(0));
+                expect(await keys.readAsString(), before);
                 final forgotten = await runControl(
                   'uninstall',
                   'remove assignment',
@@ -3540,6 +3584,22 @@ esac
                 expect(forgotten.exitCode, 0, reason: forgotten.errors);
                 expect(forgotten.output, binding);
                 expect(Directory(data).existsSync(), isFalse);
+                final retried = await runControl('uninstall', '');
+                expect(retried.exitCode, 0, reason: retried.errors);
+                expect(retried.output, binding);
+                expect(await keys.readAsString(), before);
+                final revoked = await runControl('finish-uninstall', '');
+                expect(revoked.exitCode, 0, reason: revoked.errors);
+                expect(jsonDecode(revoked.output), {'key_revoked': true});
+                expect(await keys.readAsString(), retainedKeys);
+                expect(Directory(ssh).listSync().map((entry) => entry.path), [
+                  keys.path,
+                ]);
+                final stale = await runControl('setup-checked', 'candidate upload');
+                expect(stale.exitCode, isNot(0));
+                expect(Directory(data).existsSync(), isFalse);
+                final reconnected = await install(withArchive: false);
+                expect(reconnected.exitCode, 0, reason: '${reconnected.stderr}');
               }
             }
           } else {

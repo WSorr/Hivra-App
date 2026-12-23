@@ -154,6 +154,12 @@ are removed when the command finishes. A retry reuses that staging location
 under the installation lock. Start preparation cannot dispatch provider
 requests. A checked Start can reuse an installation after assignment removal,
 recreating its private data directory and enabling its service again.
+Removing an assigned package returns its checkpoint, then stops the service
+and removes the assignment directory. The client retains the acknowledged
+removal until the VPS revokes that Capsule's restricted SSH key. Retrying
+keeps the existing local checkpoint and leaves other SSH entries intact. An
+existing VPS using an older control program can receive this cleanup support
+through owner-authenticated Restore VPS access without replacing its runtime.
 Setup preserves an existing checkpoint for the target Capsule even if it has
 no execution grant, and publishes the new binding only after adoption
 succeeds. The runner persists the prepared change
