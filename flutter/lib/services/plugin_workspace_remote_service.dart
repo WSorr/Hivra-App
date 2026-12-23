@@ -340,6 +340,8 @@ class PluginWorkspaceRemoteService {
           distribution.files,
           public,
           c['executor_id'] as String,
+          owner: owner,
+          pluginId: pluginId,
           payload: upload,
           reinstall: reinstall,
           updateSigner: updateSigner,
@@ -430,20 +432,26 @@ class PluginWorkspaceRemoteService {
     WasmPluginRecord record, {
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic>? checkpoint,
+    Map<String, dynamic>? expectedAssignment,
     required Future<void> Function() authorize,
     required Future<void> Function() onUnapplied,
   }) async {
     var dispatching = false;
     try {
       if (c['removal'] != null) {
-        throw VpsStartRejected('Finish removing the VPS assignment before Start.');
+        throw VpsStartRejected(
+          'Finish removing the VPS assignment before Start.',
+        );
       }
       final input = await _setupInput(
         c,
         record,
         credentialBindings: credentialBindings,
       );
-      if (checkpoint != null) input['checkpoint'] = checkpoint;
+      if (checkpoint != null) {
+        input['checkpoint'] = checkpoint;
+        input['expected_assignment'] = expectedAssignment;
+      }
       final result = _json(
         await _exchange(
           c,
@@ -467,8 +475,8 @@ class PluginWorkspaceRemoteService {
     }
   }
 
-  /// Server-owner recovery is intentionally separate from the Capsule's
-  /// restricted SSH key. It neither adopts the run nor transfers its grant.
+  /// Follow the current assignment over an enrolled controller key.
+  /// Server-owner authentication remains available for access recovery.
   Future<Map<String, dynamic>> manageCurrentRun(
     Map<String, dynamic> c, {
     required String password,
@@ -477,8 +485,25 @@ class PluginWorkspaceRemoteService {
     required bool Function() stillOwned,
   }) async {
     validateConnection(c, c['owner'] as String, c['plugin_id'] as String);
-    if (password.isEmpty || !stillOwned()) {
+    if (!stillOwned()) {
       throw StateError('Confirm access to the saved VPS');
+    }
+    if (password.isEmpty) {
+      return currentRunFromOwnerChannel(
+        c,
+        operation: operation,
+        observed: observed,
+        deviceAccess: true,
+        execute:
+            (command, input) => _exchange(
+              c,
+              command,
+              input,
+              authorizeDispatch: () async {
+                if (!stillOwned()) throw StateError('Capsule changed');
+              },
+            ),
+      );
     }
     final socket = await SSHSocket.connect(
       c['host'] as String,
@@ -514,14 +539,20 @@ class PluginWorkspaceRemoteService {
     required VpsRunOperation operation,
     required Map<String, dynamic>? observed,
     required Future<String> Function(String, List<int>) execute,
+    bool deviceAccess = false,
   }) async {
+    if (deviceAccess && operation == VpsRunOperation.revokeDevice) {
+      throw StateError('Restore VPS access to revoke a device key');
+    }
     const root = '/var/lib/hivra-workspace';
     const binary = '/opt/hivra-workspace/current/bin/hivra-workspace-runner';
     final binding = _json(
       await execute(
-        'if [ -f $root/runner.json ] && [ ! -L $root/runner.json ]; '
-        'then cat $root/runner.json; else printf "{}"; fi',
-        const [],
+        deviceAccess
+            ? 'task'
+            : 'if [ -f $root/runner.json ] && [ ! -L $root/runner.json ]; '
+                'then cat $root/runner.json; else printf "{}"; fi',
+        deviceAccess ? utf8.encode('{"command":"binding"}\n') : const [],
       ),
     );
     if (binding.isEmpty && operation == VpsRunOperation.view) {
@@ -541,7 +572,7 @@ class PluginWorkspaceRemoteService {
     Future<Map<String, dynamic>> run(Map<String, dynamic> action) async {
       final response = _json(
         await execute(
-          '$binary request $root',
+          deviceAccess ? 'task' : '$binary request $root',
           utf8.encode('${jsonEncode({...binding, ...action})}\n'),
         ),
       );
@@ -572,7 +603,8 @@ class PluginWorkspaceRemoteService {
           'revision': e?['revision'],
           'handoff_id': e?['handoff_id'],
         },
-        'can_revoke_device': binding['executor_id'] != c['executor_id'],
+        'can_revoke_device':
+            !deviceAccess && binding['executor_id'] != c['executor_id'],
         'can_stop':
             e?['running'] == true &&
             e?['revision'] is int &&
@@ -727,7 +759,10 @@ revoke_workspace_key '$id'
   }
 
   Future<void> rememberRemoval(Map<String, dynamic> c) async {
-    final saved = await connection(c['owner'] as String, c['plugin_id'] as String);
+    final saved = await connection(
+      c['owner'] as String,
+      c['plugin_id'] as String,
+    );
     if (!mapEquals(c, saved)) throw StateError('Saved VPS connection changed');
     if (c['removal'] == null) await _save({...c, 'removal': 'pending'});
   }
@@ -735,22 +770,33 @@ revoke_workspace_key '$id'
   Future<void> uninstall(Map<String, dynamic> c) async {
     final owner = c['owner'] as String;
     final plugin = c['plugin_id'] as String;
-    if (c['removal'] == null || !mapEquals(c, await connection(owner, plugin))) {
+    if (c['removal'] == null ||
+        !mapEquals(c, await connection(owner, plugin))) {
       throw StateError('Saved VPS removal changed');
     }
     if (c['removal'] == 'pending') {
       final request = {
         for (final name in [
-          'owner', 'plugin_id', 'executor_id', 'package_id', 'package_digest',
+          'owner',
+          'plugin_id',
+          'executor_id',
+          'package_id',
+          'package_digest',
         ])
           name: c[name],
         'command': 'forget',
       };
       final response = _json(
-        await _exchange(c, 'uninstall', utf8.encode('${jsonEncode(request)}\n')),
+        await _exchange(
+          c,
+          'uninstall',
+          utf8.encode('${jsonEncode(request)}\n'),
+        ),
       );
       final result = response['result'];
-      if (response['ok'] != true || result is! Map || result['binding'] is! Map) {
+      if (response['ok'] != true ||
+          result is! Map ||
+          result['binding'] is! Map) {
         throw StateError('Remote uninstall was not acknowledged');
       }
       _checkBinding(
@@ -764,7 +810,9 @@ revoke_workspace_key '$id'
     try {
       final result = _json(await _exchange(c, 'finish-uninstall', const []));
       if (result['key_revoked'] != true) {
-        throw StateError('The VPS did not confirm removal of the Hivra SSH key');
+        throw StateError(
+          'The VPS did not confirm removal of the Hivra SSH key',
+        );
       }
     } on SSHAuthFailError {
       // An acknowledged removal can be followed by a lost final reply. The
@@ -866,7 +914,9 @@ revoke_workspace_key '$id'
         );
       }
       if (command == 'finish-uninstall' && session.exitCode == 64) {
-        throw StateError('Restore VPS access to finish removing the Hivra SSH key');
+        throw StateError(
+          'Restore VPS access to finish removing the Hivra SSH key',
+        );
       }
       if (session.exitCode != 0 ||
           stdout.length > 8 * 1024 * 1024 ||
@@ -973,6 +1023,8 @@ revoke_workspace_key '$id'
     bool reinstall = false,
     bool includeArchive = true,
     String? updateSigner,
+    String? owner,
+    String? pluginId,
   }) {
     final distribution = verifyDistribution(archive, '$digest  $_archive');
     return _installationScript(
@@ -980,6 +1032,8 @@ revoke_workspace_key '$id'
       distribution.files,
       publicKey,
       executorId,
+      owner: owner,
+      pluginId: pluginId,
       payload: includeArchive ? archive : null,
       reinstall: reinstall,
       updateSigner: updateSigner,
@@ -991,6 +1045,8 @@ revoke_workspace_key '$id'
     Map<String, String> files,
     String publicKey,
     String executorId, {
+    required String? owner,
+    required String? pluginId,
     required List<int>? payload,
     required bool reinstall,
     required String? updateSigner,
@@ -999,7 +1055,12 @@ revoke_workspace_key '$id'
         !RegExp(
           r'^ssh-ed25519 [A-Za-z0-9+/=]+ hivra-workspace-[0-9a-f]{64}$',
         ).hasMatch(publicKey) ||
-        !publicKey.endsWith(' hivra-workspace-$executorId')) {
+        !publicKey.endsWith(' hivra-workspace-$executorId') ||
+        (owner == null && pluginId != null) ||
+        (owner != null &&
+            (!RegExp(r'^[0-9a-f]{64}$').hasMatch(owner) ||
+                pluginId == null ||
+                !RegExp(r'^[a-z][a-z0-9.-]{0,127}$').hasMatch(pluginId)))) {
       throw StateError('Invalid installation input');
     }
     if (updateSigner != null &&
@@ -1008,8 +1069,10 @@ revoke_workspace_key '$id'
         ).hasMatch(updateSigner)) {
       throw StateError('Invalid VPS runtime publisher');
     }
+    final controller =
+        owner == null ? executorId : '$executorId $owner $pluginId';
     final keyLine =
-        'restrict,command="/opt/hivra-workspace/control $executorId" $publicKey';
+        'restrict,command="/opt/hivra-workspace/control $controller" $publicKey';
     final hashes = files.entries
         .map((file) => '${file.value}  ${file.key}')
         .join('\n');
@@ -1102,8 +1165,8 @@ fi
 # Explicit owner access can refresh the old controller without a runtime swap.
 if [ -f "\$base/control" ] && [ ! -L "\$base/control" ] &&
    { grep -Fq 'payload=\$base/.start.payload' "\$base/control" ||
-     { grep -Fxq '  uninstall)' "\$base/control" &&
-       ! grep -Fxq '  finish-uninstall)' "\$base/control"; }; }; then
+     { grep -Fxq '  setup|setup-checked)' "\$base/control" &&
+       ! grep -Fxq '  task)' "\$base/control"; }; }; then
   replace_control
 fi
 [ ! -L /root/.ssh ]
@@ -1286,6 +1349,8 @@ finish_start() {
 }
 start_workspace() {
   executor=$1
+  owner=$2
+  plugin=$3
   binary="$base/current/bin/hivra-workspace-runner"
   start_stage=/run/hivra-workspace-start
   [ ! -L "$start_stage" ]
@@ -1305,7 +1370,8 @@ start_workspace() {
   fi
   install -d -m 700 -o hivra-workspace -g hivra-workspace "$start_stage/check"
   if ! runuser -u hivra-workspace -- env TMPDIR="$start_stage/check" \
-    HIVRA_WORKSPACE_EXECUTOR_ID="$executor" "$binary" check-setup "$data" <"$payload" >/dev/null; then
+    HIVRA_WORKSPACE_EXECUTOR_ID="$executor" HIVRA_WORKSPACE_CONTROLLER_OWNER="$owner" \
+    HIVRA_WORKSPACE_CONTROLLER_PLUGIN="$plugin" "$binary" check-setup "$data" <"$payload" >/dev/null; then
     printf '%s\n' '{"error":"start_rejected"}'
     return
   fi
@@ -1315,6 +1381,7 @@ start_workspace() {
   restart=1
   systemctl stop hivra-workspace-runner.service
   runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="$executor" \
+    HIVRA_WORKSPACE_CONTROLLER_OWNER="$owner" HIVRA_WORKSPACE_CONTROLLER_PLUGIN="$plugin" \
     "$binary" setup "$data" <"$payload"
 }
 ''';
@@ -1322,7 +1389,14 @@ start_workspace() {
   static const _revokeWorkspaceKey = r'''
 workspace_key_lines() {
   awk -v id="$1" -v match_key="$2" '
-    (index($0, "restrict,command=\"/opt/hivra-workspace/control " id "\" ssh-ed25519 ") == 1 && $NF == "hivra-workspace-" id) == match_key
+    {
+      prefix = "restrict,command=\"/opt/hivra-workspace/control " id
+      suffix = substr($0, length(prefix) + 1)
+      legacy = index(suffix, "\" ssh-ed25519 ") == 1
+      scoped = suffix ~ /^ [a-f0-9]+ [a-z][a-z0-9.-]*" ssh-ed25519 /
+      managed = index($0, prefix) == 1 && (legacy || scoped) && $NF == "hivra-workspace-" id
+      if (managed == match_key) print
+    }
   ' /root/.ssh/authorized_keys
 }
 revoke_workspace_key() (
@@ -1346,7 +1420,7 @@ $_runtimeActivation
 $_signedRuntimeUpdate
 $_startWorkspace
 $_revokeWorkspaceKey
-[ "\$#" = 1 ]
+[ "\$#" = 1 ] || [ "\$#" = 3 ]
 case "\$1" in *[!0-9a-f]*|'') exit 64 ;; esac
 [ "\${#1}" = 64 ]
 case "\${SSH_ORIGINAL_COMMAND:-}" in
@@ -1356,12 +1430,17 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
     ;;
 esac
 case "\${SSH_ORIGINAL_COMMAND:-}" in
+  task)
+    [ "\$#" = 3 ]
+    workspace_key_lines "\$1" 1 | grep -q .
+    exec runuser -u hivra-workspace -- env HIVRA_WORKSPACE_CONTROLLER_OWNER="\$2" HIVRA_WORKSPACE_CONTROLLER_PLUGIN="\$3" /opt/hivra-workspace/current/bin/hivra-workspace-runner task /var/lib/hivra-workspace
+    ;;
   request)
-    exec runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" /opt/hivra-workspace/current/bin/hivra-workspace-runner request /var/lib/hivra-workspace ;;
+    exec runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" HIVRA_WORKSPACE_CONTROLLER_OWNER="\${2-}" HIVRA_WORKSPACE_CONTROLLER_PLUGIN="\${3-}" /opt/hivra-workspace/current/bin/hivra-workspace-runner request /var/lib/hivra-workspace ;;
   setup|setup-checked)
     # A connection authenticated before revocation cannot start a new run.
     workspace_key_lines "\$1" 1 | grep -q .
-    start_workspace "\$1"
+    start_workspace "\$1" "\${2-}" "\${3-}"
     ;;
   update-runtime)
     update_runtime "\$1"

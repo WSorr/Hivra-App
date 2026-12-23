@@ -106,17 +106,23 @@ void main() {
   });
 
   test(
-    'another Capsule can inspect and stop only the verified VPS run',
+    'an enrolled second device can stop the same VPS assignment across restart',
     () async {
       final source = await Fixture.create();
       addTearDown(source.close);
-      final server = await Fixture.create();
+      final server = await Fixture.create(headless: true);
       addTearDown(server.close);
       final local = source.runtime();
-      await source.enable();
-      final checkpoint = await local.releaseWorkspaceToVps(
-        source.registry.record,
-        executorId: 'e' * 64,
+      final checkpoint = await local.setWorkspaceExecution(
+        record: source.registry.record,
+        enabled: true,
+        expiresAtMs:
+            DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+        approvedScope: source.schedule,
+        credentialBindings: const {
+          'default': {'token': 'ref-token'},
+        },
+        releaseToExecutorId: 'e' * 64,
       );
       final runtime = server.runtime(
         executionHost: 'vps',
@@ -134,15 +140,29 @@ void main() {
         'package_digest': server.registry.digest,
         'executor_id': 'e' * 64,
       };
+      final config = File('${server.home.path}/runner.json');
+      await config.writeAsString(jsonEncode(binding));
+      expect((await Process.run('chmod', ['600', config.path])).exitCode, 0);
       final ownerChannel = WorkspaceRunner(
         root: server.home,
         runtime: runtime,
         registry: server.registry,
         binding: binding,
       );
+      await ownerChannel.start();
+      addTearDown(ownerChannel.close);
+      await expectLater(
+        WorkspaceRunner.controlTask(
+          server.home,
+          {'command': 'binding'},
+          owner: 'f' * 64,
+          plugin: record.pluginId,
+        ),
+        throwsStateError,
+      );
       final normal = await ownerChannel.dispatch({
         ...binding,
-        'owner': 'f' * 64,
+        'owner': server.owner,
         'executor_id': 'f' * 64,
         'command': 'status',
       });
@@ -163,11 +183,14 @@ void main() {
         control,
         operation: action,
         observed: observed,
-        execute: (_, bytes) async {
-          if (bytes.isEmpty) return jsonEncode(binding);
+        deviceAccess: true,
+        execute: (command, bytes) async {
+          expect(command, 'task');
           final request =
               jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
-          calls.add(request['command'] as String);
+          if (request['command'] != 'binding') {
+            calls.add(request['command'] as String);
+          }
           if (renewBeforeStop && request['command'] == 'execution') {
             renewBeforeStop = false;
             expect(request['expected_revision'], before['revision']);
@@ -179,10 +202,14 @@ void main() {
               approvedScope: server.schedule,
             );
           }
-          return jsonEncode({
-            'ok': true,
-            'result': await ownerChannel.dispatch(request),
-          });
+          return jsonEncode(
+            await WorkspaceRunner.controlTask(
+              server.home,
+              request,
+              owner: server.owner,
+              plugin: record.pluginId,
+            ),
+          );
         },
       );
       final observed = await operation(VpsRunOperation.view);
@@ -229,6 +256,25 @@ void main() {
       final grant = await runtime.readWorkspaceExecution(record);
       expect(grant?['revoked'], isTrue);
       expect(grant?['expires_at_ms'], renewedExpiry);
+      await ownerChannel.close();
+      final restarted = WorkspaceRunner(
+        root: server.home,
+        runtime: server.runtime(
+          executionHost: 'vps',
+          executionIdentity: 'e' * 64,
+        ),
+        registry: server.registry,
+        binding: binding,
+      );
+      await restarted.start();
+      addTearDown(restarted.close);
+      final afterRestart = await operation(VpsRunOperation.view);
+      expect(afterRestart['state'], 'idle');
+      expect(
+        afterRestart['token']['handoff_id'],
+        observed['token']['handoff_id'],
+      );
+      expect(afterRestart['token']['revision'], grant?['revision']);
       expect(server.sends, 0);
     },
   );
@@ -435,6 +481,54 @@ void main() {
         binding,
       );
       expect(await pending.parent.exists(), isFalse);
+      await runner.close();
+
+      fixture.registry.digest = sha256.convert(bytes).toString();
+      final request = await fixture.runtime().setWorkspaceExecution(
+        record: fixture.registry.record,
+        enabled: true,
+        expiresAtMs:
+            DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+        approvedScope: fixture.schedule,
+        credentialBindings: const {
+          'default': {'token': 'ref-token'},
+        },
+        releaseToExecutorId: 'e' * 64,
+      );
+      final start = {
+        'owner': fixture.owner,
+        'plugin_id': plugin,
+        'package_digest': fixture.registry.digest,
+        'executor_id': 'e' * 64,
+        'package': base64Encode(bytes),
+        'credentials': null,
+        'checkpoint': request,
+        'expected_assignment': null,
+      };
+      final accepted = await WorkspaceRunner.setup(root, start);
+      final files = CapsuleFileStore(
+        dirs: UserVisibleDataDirectoryService(runtimeRootOverride: root.path),
+      );
+      final capsule = await files.capsuleDirForHex(fixture.owner);
+      Future<String?> persisted() =>
+          files.readPluginState(capsule, plugin, 'workspace-execution.v1.json');
+      final grant = await persisted();
+      expect(grant, isNotNull);
+      expect(await WorkspaceRunner.setup(root, start), accepted);
+      await expectLater(
+        WorkspaceRunner.setup(root, {
+          ...start,
+          'checkpoint': {
+            ...request,
+            'execution': {
+              ...request['execution'] as Map,
+              'handoff_id': '8' * 64,
+            },
+          },
+        }),
+        throwsStateError,
+      );
+      expect(await persisted(), grant);
     },
   );
 
@@ -445,6 +539,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final serverCalls = <VpsRunOperation>[];
     final clientCalls = <String>[];
+    var disconnected = false;
     await tester.pumpWidget(
       MaterialApp(
         home: PluginWorkspaceScreen(
@@ -459,8 +554,9 @@ void main() {
                 reinstall = false,
               }) async => fail('Viewing a run must not reconnect or install'),
           manageVps: (password, action, observed) async {
-            expect(password, 'test-owner-password');
+            expect(password, isEmpty);
             serverCalls.add(action);
+            if (disconnected) throw const SocketException('VPS is unavailable');
             if (action == VpsRunOperation.stop) {
               expect(observed?['summary'], 'ALGO-USDT / 1H / 3 USDT');
               return {'state': 'idle'};
@@ -493,11 +589,6 @@ void main() {
     await tester.ensureVisible(button);
     await tester.tap(button);
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const ValueKey('vps-current-run-password')),
-      'test-owner-password',
-    );
-    await tester.pump();
     await tester.tap(find.text('Show run'));
     await tester.pumpAndSettle();
     expect(find.text('ALGO-USDT / 1H / 3 USDT'), findsOneWidget);
@@ -505,13 +596,25 @@ void main() {
     expect(find.textContaining('Last cycle:'), findsOneWidget);
     expect(serverCalls, [VpsRunOperation.view]);
     expect(clientCalls, ['open']);
+    disconnected = true;
+    await tester.tap(find.text('Refresh'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stale data'), findsOneWidget);
+    expect(find.text('ALGO-USDT / 1H / 3 USDT'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, 'Stop'), findsNothing);
+    disconnected = false;
+    await tester.tap(find.text('Refresh'));
+    await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
     await tester.pumpAndSettle();
-    expect(serverCalls, [VpsRunOperation.view]);
+    expect(serverCalls, List.filled(3, VpsRunOperation.view));
     await tester.tap(find.widgetWithText(FilledButton, 'Stop automation'));
     await tester.pumpAndSettle();
     expect(find.text('No active VPS run'), findsOneWidget);
-    expect(serverCalls, [VpsRunOperation.view, VpsRunOperation.stop]);
+    expect(serverCalls, [
+      ...List.filled(3, VpsRunOperation.view),
+      VpsRunOperation.stop,
+    ]);
     expect(clientCalls, ['open']);
   });
 
@@ -953,6 +1056,11 @@ void main() {
                       if (body.containsKey('handoff_id'))
                         'handoff_id': runnerGrant!['handoff_id'],
                       'runner': {'state': 'running', 'execution_controls': 5},
+                      'execution': {
+                        'handoff_id': runnerGrant!['handoff_id'],
+                        'revision': runnerGrant!['revision'],
+                        'revoked': runnerGrant!['revoked'],
+                      },
                       'view': {
                         ...presentation(),
                         'execution': {
@@ -1471,7 +1579,8 @@ void main() {
                   });
                 }
                 expect(command, 'finish-uninstall');
-                if (calls.length == 2) throw const SocketException('Lost reply');
+                if (calls.length == 2)
+                  throw const SocketException('Lost reply');
                 return '{"key_revoked":true}';
               }
               throw StateError('VPS unavailable');
@@ -1491,7 +1600,9 @@ void main() {
           expect((await registry.loadPlugins()).single.removalPending, isFalse);
           expect(secretCleanup, isFalse);
           final connection = await f.files.readPluginState(
-            dir, plugin, PluginWorkspaceRemoteService.connectionFile,
+            dir,
+            plugin,
+            PluginWorkspaceRemoteService.connectionFile,
           );
           expect(jsonDecode(connection!)['removal'], 'acknowledged');
           await module().removePlugin(f.registry.record);
@@ -3595,11 +3706,18 @@ esac
                 expect(Directory(ssh).listSync().map((entry) => entry.path), [
                   keys.path,
                 ]);
-                final stale = await runControl('setup-checked', 'candidate upload');
+                final stale = await runControl(
+                  'setup-checked',
+                  'candidate upload',
+                );
                 expect(stale.exitCode, isNot(0));
                 expect(Directory(data).existsSync(), isFalse);
                 final reconnected = await install(withArchive: false);
-                expect(reconnected.exitCode, 0, reason: '${reconnected.stderr}');
+                expect(
+                  reconnected.exitCode,
+                  0,
+                  reason: '${reconnected.stderr}',
+                );
               }
             }
           } else {
@@ -4128,10 +4246,15 @@ esac
   );
 
   test(
-    'remote Start sends the selected settings and expiry in one setup',
+    'direct Start reserves its VPS without a local grant or a duplicate setup',
     () async {
-      for (final fault in ['none', 'secret', 'stale', 'destination']) {
-        final revoke = fault != 'none';
+      for (final fault in [
+        'none',
+        'secret',
+        'other executor',
+        'destination',
+        'lost reply',
+      ]) {
         final nextDeadline =
             DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch;
         final f = await Fixture.create();
@@ -4141,12 +4264,14 @@ esac
           await package.writeAsBytes(bytes);
           f.registry.packagePath = package.path;
           f.registry.digest = sha256.convert(bytes).toString();
-          await f.enable();
-          await f.changeGrant((g) {
-            g['executor'] = 'vps';
-            g['executor_id'] = 'e' * 64;
-            g['handoff_id'] = 'd' * 64;
-          });
+          if (fault == 'other executor') {
+            await f.enable();
+            await f.changeGrant((g) {
+              g['executor'] = 'vps';
+              g['executor_id'] = 'e' * 64;
+              g['handoff_id'] = 'd' * 64;
+            });
+          }
           final dir = await f.files.capsuleDirForHex(f.owner);
           final connection = {
             'owner': f.owner,
@@ -4156,8 +4281,8 @@ esac
             'port': 22,
             'fingerprint': 'SHA256:${'A' * 43}',
             'selected': true,
-            'package_id': 'previous-server-package',
-            'package_digest': 'c' * 64,
+            'package_id': null,
+            'package_digest': null,
           };
           await f.files.writePluginState(
             dir,
@@ -4178,6 +4303,7 @@ esac
           );
           binding['package_id'] = 'new-server-package';
           binding['package_digest'] = f.registry.digest;
+          Map<String, dynamic>? accepted;
           final unused = UnusedWorkspacePorts();
           if (fault == 'secret') {
             unused.beforeResolve =
@@ -4205,6 +4331,16 @@ esac
                 command == 'request' ? body['command'] as String : command,
               );
               if (command == 'setup-checked') {
+                final local = await f.runtime().readWorkspaceExecution(
+                  f.registry.record,
+                  enforceHost: false,
+                );
+                expect(local?['executor'], 'vps');
+                expect(local?['enabled'], false);
+                expect(local?['start_pending'], true);
+                expect(body['expected_assignment'], isNull);
+                expect(body['checkpoint']['workspace'], isNull);
+                expect(body['checkpoint']['effects'], isNull);
                 expect(body['checkpoint']['execution']['settings'], {
                   'selection': 'new-choice',
                 });
@@ -4216,13 +4352,22 @@ esac
                   body['checkpoint']['execution']['executor_id'],
                   'f' * 64,
                 );
+                accepted = Map<String, dynamic>.from(
+                  body['checkpoint']['execution'] as Map,
+                );
+                if (fault == 'lost reply') {
+                  throw const SocketException('Start reply lost');
+                }
                 return jsonEncode(binding);
               }
               return jsonEncode({
                 'ok': true,
                 'result': {
                   'binding': binding,
+                  if (body.containsKey('handoff_id'))
+                    'handoff_id': accepted?['handoff_id'],
                   'runner': {'state': 'running', 'execution_controls': 4},
+                  'execution': accepted,
                   'view': {
                     ...presentation(),
                     'execution': {
@@ -4261,13 +4406,7 @@ esac
             readActiveCapsuleRootHex: () => f.owner,
             workspaceRemote: remote,
           );
-          if (fault == 'stale') {
-            await f.changeGrant((g) {
-              g['enabled'] = false;
-              g['revision']++;
-            });
-          }
-          if (!revoke) {
+          if (fault == 'none') {
             await expectLater(
               module.setWorkspaceExecution(
                 record: f.registry.record,
@@ -4287,24 +4426,42 @@ esac
               reason: 'A permissions edit must not replace the runner',
             );
           }
-          final operation = module.setWorkspaceExecution(
+          Future<Map<String, dynamic>> begin() => module.setWorkspaceExecution(
             record: f.registry.record,
             enabled: true,
             expiresAtMs: nextDeadline,
-            expectedRevision: 1,
             approvedScope: {
               ...f.schedule,
               'start_action': 'begin_owner_workflow',
             },
+            credentialBindings: {
+              'default': {'token': 'ref-token'},
+            },
             settings: const {'selection': 'new-choice'},
           );
-          if (revoke) {
-            await expectLater(operation, throwsStateError);
+          if (fault == 'secret' ||
+              fault == 'other executor' ||
+              fault == 'destination') {
+            await expectLater(begin(), throwsStateError);
             expect(calls, isEmpty);
           } else {
-            final view = await operation;
+            if (fault == 'lost reply') {
+              await expectLater(begin(), throwsA(isA<SocketException>()));
+            }
+            final view = await begin();
             expect(view['host_connection']['target'], 'vps');
             expect(calls.first, 'setup-checked');
+            expect(
+              calls.where((call) => call == 'setup-checked'),
+              hasLength(1),
+            );
+            expect(
+              (await module.readWorkspaceExecution(
+                f.registry.record,
+                enforceHost: false,
+              ))?['start_pending'],
+              isNull,
+            );
             expect(calls, isNot(contains('action')));
             expect(calls, isNot(contains('execution')));
           }

@@ -22,7 +22,7 @@ void main() {
   final path = Platform.environment['JACK_PRODUCT_ARTIFACTS'];
   final repo = Platform.environment['JACK_PRODUCT_REPO'];
   test(
-    'dev.4 replaces a different Capsule with retained state on the same VPS',
+    'dev.4 preserves retained state and rejects a second assignment until Stop',
     () async {
       final oldCwd = Directory.current;
       Directory.current = path!;
@@ -160,7 +160,7 @@ void main() {
           action: 'open',
           readOnly: true,
         );
-        await local.setWorkspaceExecution(
+        final assignment = await local.setWorkspaceExecution(
           record: record,
           enabled: true,
           expiresAtMs: expires,
@@ -190,10 +190,8 @@ void main() {
           'package_digest': sha256.convert(bytes).toString(),
           'package': base64Encode(bytes),
           'credentials': credentials,
-          'checkpoint': await local.releaseWorkspaceToVps(
-            record,
-            executorId: key,
-          ),
+          'checkpoint': assignment,
+          'expected_assignment': null,
         };
       }
 
@@ -263,7 +261,10 @@ void main() {
       });
       expect(retained['runner'], before['runner']);
       expect(retained['view']['execution'], before['view']['execution']);
-      await WorkspaceRunner.setup(targetRoot, mobileStart, checkOnly: true);
+      await expectLater(
+        WorkspaceRunner.setup(targetRoot, mobileStart, checkOnly: true),
+        throwsStateError,
+      );
       expect(
         (await running.dispatch({
           ...oldBinding,
@@ -271,6 +272,18 @@ void main() {
         }))['view']['execution']['running'],
         isTrue,
       );
+      final execution = before['execution'] as Map;
+      await running.dispatch({
+        ...oldBinding,
+        'command': 'execution',
+        'enabled': false,
+        'settings': <String, dynamic>{},
+        'scope': null,
+        'revoke': true,
+        'expires_at_ms': null,
+        'expected_revision': execution['revision'],
+        'handoff_id': execution['handoff_id'],
+      });
       await running.close();
       final oldGrant = await targetFiles.readPluginState(
         macDir,

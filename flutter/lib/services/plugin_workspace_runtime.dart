@@ -672,6 +672,17 @@ class PluginWorkspaceRuntime {
       enforceHost: !releasing,
       allowRemoteRecoveryBinding: approvedReplacement,
     );
+    if (releasing && previous != null) {
+      if (previous['executor'] == 'vps') {
+        if (previous['executor_id'] != releaseToExecutorId) {
+          throw StateError('Stop the assignment on its current executor first');
+        }
+      } else if (workspaceExecutionIsActive(previous)) {
+        throw StateError(
+          'Stop the local assignment before starting on the VPS',
+        );
+      }
+    }
     if (settings.isEmpty && previous?['settings'] is Map) {
       settings = Map<String, dynamic>.from(previous!['settings'] as Map);
     }
@@ -769,7 +780,14 @@ class PluginWorkspaceRuntime {
     Future<void> saveControl([Map<String, dynamic>? workspace]) => _serialize(
       '$key::execution',
       () => _withWorkspaceLease(owner, record, () async {
-        final encoded = jsonEncode(control);
+        // The controller reserves the destination before sending Start so a
+        // missing reply cannot enable local execution. The live grant exists
+        // only on the executor after it accepts the request.
+        final encoded = jsonEncode(
+          releasing
+              ? {...control, 'enabled': false, 'start_pending': true}
+              : control,
+        );
         if (utf8.encode(encoded).length > 8192) {
           throw StateError('Permission metadata exceeds bound');
         }
@@ -863,13 +881,18 @@ class PluginWorkspaceRuntime {
         }),
       );
     }
-    _armScheduledExecution(record, owner, control, runImmediately: enabled);
-    if (releaseToExecutorId != null) {
+    if (releasing) {
       stopWorkspaceScheduling(pluginId: record.pluginId);
-      // The target has not acknowledged adoption yet. A source-side snapshot
-      // is neither a running-local status nor evidence of a running VPS.
-      return {'execution': _executionPresentation(control, null)};
+      return {
+        'owner': owner,
+        'plugin_id': record.pluginId,
+        'package_digest': control['package_digest'],
+        'execution': control,
+        'workspace': null,
+        'effects': null,
+      };
     }
+    _armScheduledExecution(record, owner, control, runImmediately: enabled);
     if (executionHost == 'vps' && revoke) {
       // The persisted host revocation is the receipt. Rendering the package
       // can fail after a successful Stop and must not hide that transition.
@@ -1042,7 +1065,20 @@ class PluginWorkspaceRuntime {
           !_matchesWorkspaceHandoff(current, expected)) {
         throw StateError('VPS assignment changed before acknowledgement');
       }
-      return confirm();
+      final result = await confirm();
+      if (current?['start_pending'] == true) {
+        final directory = await _fileStore.capsuleDirForHex(
+          owner,
+          create: false,
+        );
+        await _fileStore.writePluginState(
+          directory,
+          record.pluginId!,
+          _executionFile,
+          jsonEncode({...current!}..remove('start_pending')),
+        );
+      }
+      return result;
     });
   }
 

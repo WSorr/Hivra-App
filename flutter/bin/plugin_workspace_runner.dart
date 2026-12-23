@@ -23,9 +23,9 @@ import 'package:hivra_app/services/wasm_plugin_runtime_service.dart';
 // SSH transports requests to the private socket; no public listener is opened.
 Future<void> main(List<String> args) async {
   if (args.length != 2 ||
-      !['serve', 'request', 'setup', 'check-setup'].contains(args[0])) {
+      !['serve', 'request', 'task', 'setup', 'check-setup'].contains(args[0])) {
     stderr.writeln(
-      'Usage: hivra-workspace-runner <serve|request|setup|check-setup> <data-root>',
+      'Usage: hivra-workspace-runner <serve|request|task|setup|check-setup> <data-root>',
     );
     exitCode = 64;
     return;
@@ -34,6 +34,17 @@ Future<void> main(List<String> args) async {
   try {
     final root = Directory(args[1]);
     if (!root.isAbsolute) throw const FormatException('Absolute root required');
+    if (args[0] == 'task') {
+      final result = await WorkspaceRunner.controlTask(
+        root,
+        await _readMessage(stdin),
+        owner: Platform.environment['HIVRA_WORKSPACE_CONTROLLER_OWNER'],
+        plugin: Platform.environment['HIVRA_WORKSPACE_CONTROLLER_PLUGIN'],
+      );
+      stdout.writeln(jsonEncode(result));
+      if (result['ok'] == false) exitCode = 1;
+      return;
+    }
     if (args[0] == 'request') {
       final input = await _readMessage(stdin);
       _verifyTransportIdentity(input);
@@ -197,7 +208,10 @@ class WorkspaceRunner {
     bool checkOnly = false,
   }) async {
     if (!root.isAbsolute ||
-        input.length != (input.containsKey('checkpoint') ? 7 : 6) ||
+        input.length !=
+            6 +
+                (input.containsKey('checkpoint') ? 1 : 0) +
+                (input.containsKey('expected_assignment') ? 1 : 0) ||
         !input.keys.toSet().containsAll(const {
           'owner',
           'plugin_id',
@@ -217,6 +231,9 @@ class WorkspaceRunner {
         (input['package'] as String).length > 5592408 ||
         (input['credentials'] != null && input['credentials'] is! Map) ||
         (input.containsKey('checkpoint') && input['checkpoint'] is! Map) ||
+        (input.containsKey('expected_assignment') &&
+            (input['checkpoint'] == null ||
+                !_validExpectedAssignment(input['expected_assignment']))) ||
         await FileSystemEntity.type(root.path, followLinks: false) !=
             FileSystemEntityType.directory ||
         (await root.stat()).mode & 0x3f != 0) {
@@ -284,6 +301,15 @@ class WorkspaceRunner {
     'workspace-execution.v1.json': 8192,
     'external_effects.v1.json': 8 * 1024 * 1024,
   };
+
+  static bool _validExpectedAssignment(Object? value) =>
+      value == null ||
+      value is Map &&
+          value.length == 2 &&
+          value['handoff_id'] is String &&
+          RegExp(r'^[0-9a-f]{64}$').hasMatch(value['handoff_id'] as String) &&
+          value['revision'] is int &&
+          (value['revision'] as int) > 0;
 
   static int _setupFileLimit(String path) {
     if (path == 'runner.json' || path == 'credentials.json') return 8192;
@@ -487,8 +513,19 @@ class WorkspaceRunner {
           input['checkpoint'] == null
               ? null
               : Map<String, dynamic>.from(input['checkpoint'] as Map);
+      final expected = input['expected_assignment'] as Map?;
+      final direct = input.containsKey('expected_assignment');
+      if (direct &&
+          (checkpoint?['workspace'] != null ||
+              checkpoint?['effects'] != null ||
+              checkpoint?['execution'] is! Map ||
+              checkpoint!['execution']['enabled'] != true ||
+              checkpoint['execution']['start_pending'] != null)) {
+        throw const FormatException('Start must carry only the owner request');
+      }
       final configFile = File('${root.path}/runner.json');
       Map<String, dynamic>? previous;
+      var previousRevision = 0;
       bool replacing = false;
       if (await FileSystemEntity.type(configFile.path, followLinks: false) !=
           FileSystemEntityType.notFound) {
@@ -511,6 +548,7 @@ class WorkspaceRunner {
           enforceHost: false,
           allowRemoteRecoveryBinding: true,
         );
+        previousRevision = priorGrant?['revision'] as int? ?? 0;
         replacing =
             previous['owner'] != input['owner'] ||
             previous['plugin_id'] != input['plugin_id'] ||
@@ -536,6 +574,15 @@ class WorkspaceRunner {
           );
           return previous;
         }
+        // Check both when preparing and when committing, under the same
+        // installation lease. A stale controller cannot displace a newer run.
+        if (expected != null
+            ? (priorGrant?['handoff_id'] != expected['handoff_id'] ||
+                priorGrant?['revision'] != expected['revision'] ||
+                previous['owner'] != input['owner'])
+            : (priorGrant != null && workspaceExecutionIsActive(priorGrant))) {
+          throw StateError('The current VPS assignment was not confirmed');
+        }
         if (priorGrant != null) {
           // The system service is already stopped and drained by the installer.
           // End authority through its existing owner, preserving opaque evidence.
@@ -548,6 +595,8 @@ class WorkspaceRunner {
             await registry.removePlugin(r.id);
           }
         }
+      } else if (expected != null) {
+        throw StateError('The confirmed VPS assignment no longer exists');
       }
       final records = await registry.loadPlugins();
       if (records.any((r) => r.pluginId != input['plugin_id'])) {
@@ -664,7 +713,16 @@ class WorkspaceRunner {
         );
         await runtime.adoptWorkspaceFromLocal(
           record: record,
-          checkpoint: checkpoint,
+          checkpoint:
+              direct
+                  ? {
+                    ...checkpoint,
+                    'execution': {
+                      ...checkpoint['execution'] as Map,
+                      'revision': previousRevision + 1,
+                    },
+                  }
+                  : checkpoint,
         );
       }
       return binding;
@@ -1100,6 +1158,46 @@ class WorkspaceRunner {
     _ownedRoot = null;
   }
 
+  /// The forced SSH command supplies the controller's enrollment. It does
+  /// not give the controller the executor's identity or provider credentials.
+  static Future<Map<String, dynamic>> controlTask(
+    Directory root,
+    Map<String, dynamic> input, {
+    required String? owner,
+    required String? plugin,
+  }) async {
+    if (owner == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(owner) ||
+        plugin == null ||
+        !RegExp(r'^[a-z][a-z0-9.-]{0,127}$').hasMatch(plugin)) {
+      throw StateError('This device is not enrolled for task control');
+    }
+    final command = input['command'];
+    final readingBinding = command == 'binding' && input.length == 1;
+    if (readingBinding && await _isVacantRoot(root)) return {};
+
+    final current = await _readPrivateJson(File('${root.path}/runner.json'));
+    if (current['owner'] != owner || current['plugin_id'] != plugin) {
+      throw StateError('This device cannot manage the current VPS task');
+    }
+    if (readingBinding) return current;
+    if (!_observationBinding.every((key) => input[key] == current[key])) {
+      throw StateError('VPS assignment changed. Refresh before retrying.');
+    }
+    if (command == 'status') {
+      _validateObservation(input);
+    } else if (command == 'execution' &&
+        input['enabled'] == false &&
+        input['revoke'] == true &&
+        input['expected_revision'] is int &&
+        input['handoff_id'] is String) {
+      _validateExecutionRequest(input);
+    } else {
+      throw StateError('This control channel can only observe or stop a task');
+    }
+    return request(root, input);
+  }
+
   static Future<Map<String, dynamic>> request(
     Directory root,
     Map<String, dynamic> input,
@@ -1268,6 +1366,8 @@ class WorkspaceRunner {
 void _verifyTransportIdentity(Map<String, dynamic> input) {
   final expected = Platform.environment['HIVRA_WORKSPACE_EXECUTOR_ID'];
   final command = Platform.environment['HIVRA_WORKSPACE_COMMAND'];
+  final owner = Platform.environment['HIVRA_WORKSPACE_CONTROLLER_OWNER'];
+  final plugin = Platform.environment['HIVRA_WORKSPACE_CONTROLLER_PLUGIN'];
   if (command != null && input['command'] != command) {
     throw StateError('Transport command mismatch');
   }
@@ -1275,6 +1375,10 @@ void _verifyTransportIdentity(Map<String, dynamic> input) {
       (!RegExp(r'^[0-9a-f]{64}$').hasMatch(expected) ||
           input['executor_id'] != expected)) {
     throw StateError('SSH identity does not own this executor');
+  }
+  if ((owner?.isNotEmpty == true || plugin?.isNotEmpty == true) &&
+      (input['owner'] != owner || input['plugin_id'] != plugin)) {
+    throw StateError('This device is not enrolled for this Capsule and plugin');
   }
 }
 

@@ -542,6 +542,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final address = _vpsAddress(_view);
     var password = '';
     var checking = false;
+    var ownerAccess = false;
     var attempted = false;
     String? error;
     ({Map<String, dynamic> run, int viewedAt})? observation;
@@ -554,7 +555,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             (context) => StatefulBuilder(
               builder: (dialog, update) {
                 Future<void> apply(VpsRunOperation operation) async {
-                  if (password.isEmpty || checking) return;
+                  if (checking || ownerAccess && password.isEmpty) return;
                   if (operation != VpsRunOperation.view) {
                     final stop = operation == VpsRunOperation.stop;
                     final confirmed = await showDialog<bool>(
@@ -596,7 +597,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   attempted = true;
                   try {
                     final result = await manage(
-                      password,
+                      ownerAccess ? password : '',
                       operation,
                       observation?.run,
                     );
@@ -611,7 +612,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   } catch (e) {
                     if (dialog.mounted) {
                       update(() {
-                        observation = null;
                         error = _describeError(e);
                       });
                     }
@@ -621,7 +621,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                 }
 
                 final current = observation?.run;
-                final stops = current?['can_stop'] == true;
+                final stops = error == null && current?['can_stop'] == true;
                 return PopScope(
                   canPop: !checking,
                   child: AlertDialog(
@@ -633,11 +633,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (current == null) ...[
-                            const Text(
-                              'Confirm the VPS owner password to view or stop its current run, even if it was started on another device. This does not start a new run.',
-                            ),
-                            const SizedBox(height: 12),
+                          if (ownerAccess) ...[
                             TextField(
                               key: const ValueKey('vps-current-run-password'),
                               obscureText: true,
@@ -650,7 +646,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                 labelText: 'VPS root password',
                               ),
                             ),
-                          ] else ...[
+                            const SizedBox(height: 12),
+                          ],
+                          if (current != null) ...[
+                            if (error != null) const Text('Stale data'),
                             ..._vpsRunFacts(current),
                             if (current['message'] case final String message)
                               if (message.isNotEmpty) Text(message),
@@ -665,7 +664,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               const Text(
                                 'Hivra access from the starting device was removed.',
                               ),
-                            if (current['state'] == 'running' && !stops)
+                            if (error == null &&
+                                current['state'] == 'running' &&
+                                !stops)
                               const Text(
                                 'Update the VPS runtime to stop this run from another device.',
                               ),
@@ -687,6 +688,18 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             checking ? null : () => Navigator.pop(dialog),
                         child: const Text('Close'),
                       ),
+                      TextButton(
+                        onPressed:
+                            checking
+                                ? null
+                                : () => update(() {
+                                  ownerAccess = !ownerAccess;
+                                  password = '';
+                                }),
+                        child: Text(
+                          ownerAccess ? 'Use device access' : 'Owner access',
+                        ),
+                      ),
                       if (stops)
                         OutlinedButton(
                           onPressed:
@@ -695,7 +708,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                   : () => apply(VpsRunOperation.stop),
                           child: const Text('Stop'),
                         ),
-                      if (current?['can_revoke_device'] == true)
+                      if (error == null &&
+                          ownerAccess &&
+                          current?['can_revoke_device'] == true)
                         TextButton(
                           onPressed:
                               checking
@@ -705,7 +720,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ),
                       FilledButton(
                         onPressed:
-                            checking || password.isEmpty
+                            checking || ownerAccess && password.isEmpty
                                 ? null
                                 : () => apply(VpsRunOperation.view),
                         child: Text(current == null ? 'Show run' : 'Refresh'),
