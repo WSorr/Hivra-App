@@ -112,6 +112,7 @@ void main() {
       addTearDown(source.close);
       final server = await Fixture.create(headless: true);
       addTearDown(server.close);
+      expect((await Process.run('chmod', ['700', server.home.path])).exitCode, 0);
       final local = source.runtime();
       final checkpoint = await local.setWorkspaceExecution(
         record: source.registry.record,
