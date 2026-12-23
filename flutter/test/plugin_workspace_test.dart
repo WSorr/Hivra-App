@@ -1579,8 +1579,9 @@ void main() {
                   });
                 }
                 expect(command, 'finish-uninstall');
-                if (calls.length == 2)
+                if (calls.length == 2) {
                   throw const SocketException('Lost reply');
+                }
                 return '{"key_revoked":true}';
               }
               throw StateError('VPS unavailable');
