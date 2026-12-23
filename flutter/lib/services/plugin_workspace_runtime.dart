@@ -1513,6 +1513,7 @@ class PluginWorkspaceRuntime {
     required String executorId,
     required Map<String, dynamic> checkpoint,
     String? ownerCapsuleHex,
+    Future<void> Function()? beforeRestore,
   }) async {
     final owner =
         ownerCapsuleHex ?? activeCapsuleRootHex()?.trim().toLowerCase();
@@ -1614,6 +1615,7 @@ class PluginWorkspaceRuntime {
             );
           }
         }
+        await beforeRestore?.call();
         await _fileStore.restorePluginCheckpoint(directory, record.pluginId!, {
           if (checkpoint['workspace'] != null)
             'workspace.v1.json': checkpoint['workspace'] as String,

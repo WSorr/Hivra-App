@@ -175,23 +175,33 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         ownerCapsuleHex: owner,
         allowRemoteRecoveryBinding: true,
       );
+      var connection = await _remote.connection(owner, record.pluginId!);
       if (grant?['executor'] == 'vps') {
-        final c = await _remote.connection(owner, record.pluginId!);
-        if (c == null || c['executor_id'] != grant!['executor_id']) {
+        final assigned = connection;
+        if (assigned == null || assigned['executor_id'] != grant!['executor_id']) {
           throw StateError(
             'Reconnect the assigned VPS before removing this package',
           );
         }
-        final result = await _remote.request(c, 'return', {
+        final result = await _remote.request(assigned, 'return', {
           'handoff_id': grant['handoff_id'],
         });
         await restoreWorkspaceFromVps(
           record: record,
-          executorId: c['executor_id'] as String,
+          executorId: assigned['executor_id'] as String,
           checkpoint: Map<String, dynamic>.from(result['checkpoint'] as Map),
           ownerCapsuleHex: owner,
+          beforeRestore: () => _remote.rememberRemoval(assigned),
         );
-        await _remote.uninstall(c);
+        connection = await _remote.connection(owner, record.pluginId!);
+      }
+      final removing = connection;
+      if (removing != null && removing['removal'] != null) {
+        await withWorkspaceAuthority(
+          owner,
+          record,
+          () => _remote.uninstall(removing),
+        );
       }
     }
     stopWorkspaceScheduling(pluginId: record.pluginId);
