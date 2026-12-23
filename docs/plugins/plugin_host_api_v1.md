@@ -109,8 +109,11 @@ service availability; it cannot undo an admitted request or an exchange order.
 The existing local/VPS custody mechanism prevents two scheduled executors for
 the same grant. Package-defined scheduling needs no host trading state machine.
 
-Selecting or connecting a VPS is not execution handoff. Connect registers the
-Capsule's SSH access and installs a native runtime only when none exists. It
+VPS execution is optional. A selected VPS runs the same package and host
+contract available to the Capsule's local executor. Selecting or connecting a
+VPS is not execution handoff. Connect registers the Capsule's SSH access and
+installs a native runtime only when none exists. The initial check for a
+missing runtime does not create an installation directory. Connect
 does not stop an existing process, upload a package or service credentials,
 change its binding, or end its grant. Runtime update is a separate explicit
 operation that uses the saved, pinned VPS connection and the current
@@ -122,6 +125,9 @@ The system service reports readiness after restoring the assignment and opening
 its control socket. A runtime update keeps the prior distribution and SSH
 control in reserve until the candidate reports ready. If startup fails, the
 installer restores and starts the prior distribution with the same assignment.
+Successful activation retires the rollback copy. The service uses one current
+distribution under `/opt/hivra-workspace` and one private assignment directory
+under `/var/lib/hivra-workspace`.
 Status includes the serving process's bundled source commit when available.
 The service supervisor restarts a failed process using the persisted assignment
 and its existing permission deadline.
@@ -142,11 +148,15 @@ original expiry. The server checks the observed handoff and revision under the
 grant lease when applying a confirmed Stop. Removing the initiating device's
 Hivra SSH key revokes that device's Hivra access. The owner password is not saved.
 
-A checked Start prepares the exact package and grant in an isolated,
-temporary workspace before stopping the service. Start preparation cannot
-dispatch provider requests. Setup preserves an existing checkpoint for the
-target Capsule even if it has no execution grant, and publishes the new
-binding only after adoption succeeds. The runner persists the prepared change
+A checked Start prepares the exact package and grant in a private directory in
+`/run` before stopping the service. The bounded upload and temporary candidate
+are removed when the command finishes. A retry reuses that staging location
+under the installation lock. Start preparation cannot dispatch provider
+requests. A checked Start can reuse an installation after assignment removal,
+recreating its private data directory and enabling its service again.
+Setup preserves an existing checkpoint for the target Capsule even if it has
+no execution grant, and publishes the new binding only after adoption
+succeeds. The runner persists the prepared change
 before publishing any live files. It finishes an interrupted publication under
 its startup lease before loading the binding, credentials or scheduler. A
 rejected candidate leaves the earlier assignment intact. A failure before
@@ -220,9 +230,13 @@ identity at a different endpoint clears its cached package binding. Restoration
 uses Connect's existing installer. On a VPS without signed updates, the first
 owner-authenticated connection from a build containing the publisher installs
 the restricted control program and pins that publisher while preserving an
-existing runtime. **Update VPS runtime** thereafter uses that saved endpoint
-and accepts an archive signed by the pinned publisher. Start verifies its
-selected connection before changing authority and uses it for setup.
+existing runtime. Owner-authenticated access also refreshes older control
+programs that stored Start uploads in the installation directory. **Update VPS
+runtime** thereafter uses that saved endpoint
+and accepts an archive signed by the pinned publisher. The control program
+keeps the previous runtime until systemd confirms readiness for the replacement,
+then removes it. Failed startup restores the previous runtime. Start verifies
+its selected connection before changing authority and uses it for setup.
 
 A replaced device may also use the same authenticated `return` command with its
 original `handoff_id` to retrieve that Capsule/package's already sealed

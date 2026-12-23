@@ -1003,7 +1003,20 @@ $_controlScript
 HIVRA_CONTROL
   chmod 700 "\$1"
 }
+replace_control() (
+  [ ! -L "\$base/control" ]
+  candidate="\$base/.control.next"
+  [ ! -L "\$candidate" ]
+  trap 'rm -f "\$candidate"' EXIT
+  trap 'exit 1' HUP INT TERM
+  write_control "\$candidate"
+  mv -f "\$candidate" "\$base/control"
+)
 for path in "\$base" "\$data"; do [ ! -L "\$path" ]; done
+if [ "${payload == null ? 1 : 0}" = 1 ] && [ ! -e "\$base" ]; then
+  printf '%s\\n' '{"archive_required":true}'
+  exit 0
+fi
 mkdir -p "\$base"
 chmod 755 "\$base"
 [ ! -L "\$base/current" ]
@@ -1052,27 +1065,35 @@ fi
 ${updateSigner == null ? '' : '''
 [ ! -L "\$base/runner-signers" ]
 if [ ! -f "\$base/runner-signers" ]; then
-  control=\$(mktemp "\$base/.control.XXXXXX")
-  signers=\$(mktemp "\$base/.signers.XXXXXX")
-  trap 'rm -f "\$control" "\$signers"' EXIT
-  write_control "\$control"
+  signers="\$base/.signers.next"
+  [ ! -L "\$signers" ]
+  trap 'rm -f "\$signers"' EXIT
+  trap 'exit 1' HUP INT TERM
   printf '%s\\n' '$updateSigner' >"\$signers"
-  mv -f "\$control" "\$base/control"
+  replace_control
   mv -f "\$signers" "\$base/runner-signers"
-  trap - EXIT
+  trap - EXIT HUP INT TERM
 fi
 '''}
+# Explicit owner access can refresh the old controller without a runtime swap.
+if [ -f "\$base/control" ] && [ ! -L "\$base/control" ] &&
+   grep -Fq "payload=\$base/.start.payload" "\$base/control"; then
+  replace_control
+fi
 [ ! -L /root/.ssh ]
 install -d -m 700 /root/.ssh
 [ ! -L /root/.ssh/authorized_keys ]
 [ ! -L /root/.ssh/authorized_keys.hivra.next ]
 if [ ! -f /root/.ssh/authorized_keys ] ||
    ! awk -v expected='$keyLine' -v marker='hivra-workspace-$executorId' '\$NF == marker { count++; exact = (\$0 == expected) } END { exit !(count == 1 && exact) }' /root/.ssh/authorized_keys; then
+  trap 'rm -f /root/.ssh/authorized_keys.hivra.next' EXIT
+  trap 'exit 1' HUP INT TERM
   touch /root/.ssh/authorized_keys
   awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
   printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
   chmod 600 /root/.ssh/authorized_keys.hivra.next
   mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
+  trap - EXIT HUP INT TERM
 fi
 chmod 600 /root/.ssh/authorized_keys
 printf '%s\\n' '{"connected":true}'
@@ -1084,11 +1105,16 @@ base=/opt/hivra-workspace
 data=/var/lib/hivra-workspace
 unit=/etc/systemd/system/hivra-workspace-runner.service
 pending="\$data/$workspacePendingSetupPath"
+has_assignment() {
+  [ -f "\$data/runner.json" ] || [ -f "\$pending" ]
+}
 ''';
 
   static const _runtimeActivation = r'''
 prepare_runtime() {
-  [ ! -L "$base/staging" ] && [ ! -L "$base/current" ] && [ ! -L "$base/previous" ]
+  [ ! -L "$base/staging" ]
+  [ ! -L "$base/current" ]
+  [ ! -L "$base/previous" ]
   rm -rf "$base/staging"
   mkdir -m 700 "$base/staging"
   switched=0
@@ -1133,13 +1159,15 @@ extract_runtime() {
 }
 activate_runtime() {
   install_unit=$1
-  if [ -f "$data/runner.json" ] || [ -f "$pending" ]; then
+  if has_assignment; then
     resume=1
     systemctl stop hivra-workspace-runner.service
   fi
-  rm -rf "$base/previous"
   if [ -d "$base/current" ]; then
+    rm -rf "$base/previous"
     mv "$base/current" "$base/previous"
+  fi
+  if [ -d "$base/previous" ]; then
     restore=1
   fi
   mv "$base/staging" "$base/current"
@@ -1156,6 +1184,11 @@ activate_runtime() {
     mv -f "$base/current/control.next" "$base/control"
   fi
   trap - EXIT HUP INT TERM
+  discard_rollback
+}
+discard_rollback() {
+  rm -rf "$base/previous" ||
+    printf '%s\n' 'VPS could not remove the previous runtime' >&2
 }
 ''';
 
@@ -1203,10 +1236,60 @@ update_runtime() {
      cmp -s "$base/staging/bin/hivra-workspace-runner" "$base/current/bin/hivra-workspace-runner" &&
      cmp -s "$base/staging/bin/libhivra_ffi.so" "$base/current/bin/libhivra_ffi.so"; then
     systemctl start hivra-workspace-runner.service
+    discard_rollback
   else
     activate_runtime 0
   fi
   printf '{"runtime_sha256":"%s"}\n' "$digest"
+}
+''';
+
+  static const _startWorkspace = r'''
+finish_start() {
+  result=$?
+  rm -rf "$start_stage" || result=1
+  if [ "$restart" = 1 ]; then
+    if has_assignment; then
+      systemctl start hivra-workspace-runner.service || result=1
+    else
+      systemctl disable hivra-workspace-runner.service >/dev/null 2>&1 ||
+        result=1
+    fi
+  fi
+  exit "$result"
+}
+start_workspace() {
+  executor=$1
+  binary="$base/current/bin/hivra-workspace-runner"
+  start_stage=/run/hivra-workspace-start
+  [ ! -L "$start_stage" ]
+  [ ! -L "$data" ]
+  rm -rf "$start_stage"
+  mkdir -m 711 "$start_stage"
+  restart=0
+  if [ -f "$pending" ]; then restart=1; fi
+  trap finish_start EXIT
+  trap 'exit 1' HUP INT TERM
+  rm -f "$base/.start.payload"
+  payload="$start_stage/payload"
+  head -c 8388609 >"$payload"
+  [ "$(wc -c <"$payload")" -le 8388608 ]
+  if [ ! -d "$data" ]; then
+    install -d -m 700 -o hivra-workspace -g hivra-workspace "$data"
+  fi
+  install -d -m 700 -o hivra-workspace -g hivra-workspace "$start_stage/check"
+  if ! runuser -u hivra-workspace -- env TMPDIR="$start_stage/check" \
+    HIVRA_WORKSPACE_EXECUTOR_ID="$executor" "$binary" check-setup "$data" <"$payload" >/dev/null; then
+    printf '%s\n' '{"error":"start_rejected"}'
+    return
+  fi
+  if ! systemctl is-enabled --quiet hivra-workspace-runner.service; then
+    systemctl enable hivra-workspace-runner.service >/dev/null 2>&1
+  fi
+  restart=1
+  systemctl stop hivra-workspace-runner.service
+  runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="$executor" \
+    "$binary" setup "$data" <"$payload"
 }
 ''';
 
@@ -1217,6 +1300,7 @@ umask 077
 $_runtimePaths
 $_runtimeActivation
 $_signedRuntimeUpdate
+$_startWorkspace
 [ "\$#" = 1 ]
 case "\$1" in *[!0-9a-f]*|'') exit 64 ;; esac
 [ "\${#1}" = 64 ]
@@ -1244,25 +1328,7 @@ case "\${SSH_ORIGINAL_COMMAND:-}" in
   request)
     exec runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" /opt/hivra-workspace/current/bin/hivra-workspace-runner request /var/lib/hivra-workspace ;;
   setup|setup-checked)
-    umask 077
-    data=/var/lib/hivra-workspace
-    binary=/opt/hivra-workspace/current/bin/hivra-workspace-runner
-    payload=/opt/hivra-workspace/.start.payload
-    pending="\$data/$workspacePendingSetupPath"
-    [ ! -L "\$payload" ]
-    rm -f "\$payload"
-    restart=0
-    if [ -f "\$pending" ]; then restart=1; fi
-    trap 'rm -f "\$payload"; if [ "\$restart" = 1 ] && { [ -f "\$data/runner.json" ] || [ -f "\$pending" ]; }; then systemctl start hivra-workspace-runner.service; fi' EXIT
-    head -c 8388609 >"\$payload"
-    [ "\$(wc -c <"\$payload")" -le 8388608 ]
-    if ! runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" "\$binary" check-setup "\$data" <"\$payload" >/dev/null; then
-      printf '%s\n' '{"error":"start_rejected"}'
-      exit 0
-    fi
-    systemctl stop hivra-workspace-runner.service
-    restart=1
-    runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="\$1" "\$binary" setup "\$data" <"\$payload"
+    start_workspace "\$1"
     ;;
   update-runtime)
     update_runtime "\$1"
