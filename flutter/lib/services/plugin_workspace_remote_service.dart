@@ -1321,8 +1321,8 @@ start_workspace() {
 
   static const _revokeWorkspaceKey = r'''
 workspace_key_lines() {
-  awk -v id="$1" -v include="$2" '
-    (index($0, "restrict,command=\"/opt/hivra-workspace/control " id "\" ssh-ed25519 ") == 1 && $NF == "hivra-workspace-" id) == include
+  awk -v id="$1" -v match_key="$2" '
+    (index($0, "restrict,command=\"/opt/hivra-workspace/control " id "\" ssh-ed25519 ") == 1 && $NF == "hivra-workspace-" id) == match_key
   ' /root/.ssh/authorized_keys
 }
 revoke_workspace_key() (
