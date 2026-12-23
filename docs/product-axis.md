@@ -18,6 +18,9 @@ not define the person's architectural boundary. Hivra enables compatible
 participation in existing infrastructure, with the person choosing executors
 and accepting responsibility for delegated actions, budgets and data disclosure.
 
+The execution location is a replaceable resource of the person. Delegating
+computation does not move the Capsule or transfer ownership of its history.
+
 Local contexts may differ across a person's devices without creating a new
 external identity or an obligation to merge or synchronize their histories.
 Whether to transfer, retain or continue a context is an owner decision subject

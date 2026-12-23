@@ -139,7 +139,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           return false;
       }
     }
-    return view['execution']?['running'] == true;
+    return view['execution']?['running'] == true ||
+        view['current_vps_run']?['state'] == 'running';
   }
 
   void _refreshVisibleStatus() {
@@ -465,6 +466,26 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
 
   Future<void> _stopExecution({bool revoke = true}) async {
     if (_stopping) return;
+    final run = _view?['current_vps_run'] as Map<String, dynamic>?;
+    final observingRun = run?['state'] == 'running';
+    if (observingRun) {
+      if (!revoke ||
+          _busy ||
+          _choosing ||
+          _observationUnavailable ||
+          run?['can_stop'] != true ||
+          widget.manageVps == null) {
+        return;
+      }
+      setState(() => _choosing = true);
+      bool? confirmed;
+      try {
+        confirmed = await _confirmVpsOperation(context, VpsRunOperation.stop);
+      } finally {
+        if (mounted) setState(() => _choosing = false);
+      }
+      if (!mounted || confirmed != true) return;
+    }
     // Both revocation intents supersede stale reads and share one host path.
     final generation = ++_presentationGeneration;
     setState(() {
@@ -473,12 +494,20 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       _actionResultVisible = false;
     });
     try {
-      final stopped = await widget.configureExecution!(
-        enabled: false,
-        expiresAtMs: null,
-        revoke: revoke,
-        settings: const {},
-      );
+      final Map<String, dynamic> stopped;
+      if (observingRun) {
+        await widget.manageVps!('', VpsRunOperation.stop, run);
+        stopped =
+            await (widget.readWorkspaceStatus?.call() ??
+                widget.runWorkspaceAction('open', const {}));
+      } else {
+        stopped = await widget.configureExecution!(
+          enabled: false,
+          expiresAtMs: null,
+          revoke: revoke,
+          settings: const {},
+        );
+      }
       if (mounted && generation == _presentationGeneration) {
         setState(() {
           _presentFields(stopped, keepDraft: true);
@@ -536,12 +565,55 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     ];
   }
 
+  List<Widget> _vpsRunDetails(Map<String, dynamic> run) => [
+    if (run['message'] case final String message)
+      if (message.isNotEmpty) Text(message),
+    if (run['details'] case final String details)
+      if (details.isNotEmpty) Text(details),
+    for (final row in (run['rows'] as List? ?? const []).whereType<List>().take(
+      6,
+    ))
+      Text(row.join(' · ')),
+  ];
+
+  Future<bool?> _confirmVpsOperation(
+    BuildContext context,
+    VpsRunOperation operation,
+  ) {
+    final stop = operation == VpsRunOperation.stop;
+    return showDialog<bool>(
+      context: context,
+      builder:
+          (confirmation) => AlertDialog(
+            title: Text(
+              stop ? 'Stop VPS automation?' : 'Revoke starting device access?',
+            ),
+            content: Text(
+              stop
+                  ? 'This workspace will stop sending new requests. Existing service orders remain in effect.'
+                  : 'Remove the Hivra SSH key that started this run. The run and its existing service orders are not changed.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(confirmation, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(confirmation, true),
+                child: Text(stop ? 'Stop automation' : 'Revoke device'),
+              ),
+            ],
+          ),
+    );
+  }
+
   Future<void> _manageCurrentVpsRun() async {
     final manage = widget.manageVps;
     if (manage == null || _busy || _choosing) return;
     final address = _vpsAddress(_view);
     var password = '';
     var checking = false;
+    var ownerAccess = false;
     var attempted = false;
     String? error;
     ({Map<String, dynamic> run, int viewedAt})? observation;
@@ -554,38 +626,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             (context) => StatefulBuilder(
               builder: (dialog, update) {
                 Future<void> apply(VpsRunOperation operation) async {
-                  if (password.isEmpty || checking) return;
+                  if (checking || ownerAccess && password.isEmpty) return;
                   if (operation != VpsRunOperation.view) {
-                    final stop = operation == VpsRunOperation.stop;
-                    final confirmed = await showDialog<bool>(
-                      context: dialog,
-                      builder:
-                          (confirmation) => AlertDialog(
-                            title: Text(
-                              stop
-                                  ? 'Stop VPS automation?'
-                                  : 'Revoke starting device access?',
-                            ),
-                            content: Text(
-                              stop
-                                  ? 'This workspace will stop sending new requests. Existing service orders remain in effect.'
-                                  : 'Remove the Hivra SSH key that started this run. The run and its existing service orders are not changed.',
-                            ),
-                            actions: [
-                              TextButton(
-                                onPressed:
-                                    () => Navigator.pop(confirmation, false),
-                                child: const Text('Cancel'),
-                              ),
-                              FilledButton(
-                                onPressed:
-                                    () => Navigator.pop(confirmation, true),
-                                child: Text(
-                                  stop ? 'Stop automation' : 'Revoke device',
-                                ),
-                              ),
-                            ],
-                          ),
+                    final confirmed = await _confirmVpsOperation(
+                      dialog,
+                      operation,
                     );
                     if (confirmed != true || !dialog.mounted) return;
                   }
@@ -596,7 +641,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   attempted = true;
                   try {
                     final result = await manage(
-                      password,
+                      ownerAccess ? password : '',
                       operation,
                       observation?.run,
                     );
@@ -611,7 +656,6 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   } catch (e) {
                     if (dialog.mounted) {
                       update(() {
-                        observation = null;
                         error = _describeError(e);
                       });
                     }
@@ -621,7 +665,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                 }
 
                 final current = observation?.run;
-                final stops = current?['can_stop'] == true;
+                final stops = error == null && current?['can_stop'] == true;
                 return PopScope(
                   canPop: !checking,
                   child: AlertDialog(
@@ -633,11 +677,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (current == null) ...[
-                            const Text(
-                              'Confirm the VPS owner password to view or stop its current run, even if it was started on another device. This does not start a new run.',
-                            ),
-                            const SizedBox(height: 12),
+                          if (ownerAccess) ...[
                             TextField(
                               key: const ValueKey('vps-current-run-password'),
                               obscureText: true,
@@ -650,22 +690,19 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                 labelText: 'VPS root password',
                               ),
                             ),
-                          ] else ...[
+                            const SizedBox(height: 12),
+                          ],
+                          if (current != null) ...[
+                            if (error != null) const Text('Stale data'),
                             ..._vpsRunFacts(current),
-                            if (current['message'] case final String message)
-                              if (message.isNotEmpty) Text(message),
-                            if (current['details'] case final String details)
-                              if (details.isNotEmpty) Text(details),
-                            for (final row in (current['rows'] as List? ??
-                                    const [])
-                                .whereType<List>()
-                                .take(6))
-                              Text(row.join(' · ')),
+                            ..._vpsRunDetails(current),
                             if (current['device_revoked'] == true)
                               const Text(
                                 'Hivra access from the starting device was removed.',
                               ),
-                            if (current['state'] == 'running' && !stops)
+                            if (error == null &&
+                                current['state'] == 'running' &&
+                                !stops)
                               const Text(
                                 'Update the VPS runtime to stop this run from another device.',
                               ),
@@ -687,6 +724,18 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             checking ? null : () => Navigator.pop(dialog),
                         child: const Text('Close'),
                       ),
+                      TextButton(
+                        onPressed:
+                            checking
+                                ? null
+                                : () => update(() {
+                                  ownerAccess = !ownerAccess;
+                                  password = '';
+                                }),
+                        child: Text(
+                          ownerAccess ? 'Use device access' : 'Owner access',
+                        ),
+                      ),
                       if (stops)
                         OutlinedButton(
                           onPressed:
@@ -695,7 +744,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                   : () => apply(VpsRunOperation.stop),
                           child: const Text('Stop'),
                         ),
-                      if (current?['can_revoke_device'] == true)
+                      if (error == null &&
+                          ownerAccess &&
+                          current?['can_revoke_device'] == true)
                         TextButton(
                           onPressed:
                               checking
@@ -705,7 +756,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                         ),
                       FilledButton(
                         onPressed:
-                            checking || password.isEmpty
+                            checking || ownerAccess && password.isEmpty
                                 ? null
                                 : () => apply(VpsRunOperation.view),
                         child: Text(current == null ? 'Show run' : 'Refresh'),
@@ -1609,6 +1660,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final execution = view?['execution'];
+    final currentRun = view?['current_vps_run'] as Map<String, dynamic>?;
     final connectionHealth = view?['host_connection']?['health'];
     final assignmentReplaced = connectionHealth == 'replaced';
     final lastObservedAt =
@@ -1723,7 +1775,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             ? actions.where(_startsWithDraft).singleOrNull
             : null;
     final configureFirst =
-        startInConfiguration != null && !showStop && !_observationUnavailable;
+        startInConfiguration != null &&
+        currentRun?['state'] != 'idle' &&
+        !showStop &&
+        !_observationUnavailable;
     final statusActions =
         actions
             .where((action) => !identical(action, startInConfiguration))
@@ -2000,9 +2055,53 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       onPressed: _choosing ? null : _useOnline,
                       child: const Text('Recover local access'),
                     ),
-                  if (view != null) ...[
+                  if (currentRun != null && currentRun['state'] == 'running')
+                    panel('Current status', [
+                      if (_observationUnavailable)
+                        Text(
+                          'Stale data',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            color: colors.error,
+                          ),
+                        ),
+                      Text('VPS ${view?['host_connection']?['host'] ?? ''}'),
+                      ..._vpsRunFacts(currentRun),
+                      if (widget.manageVps != null)
+                        OutlinedButton.icon(
+                          key: const ValueKey('workspace-stop-vps-run'),
+                          onPressed:
+                              _busy ||
+                                      _choosing ||
+                                      _observationUnavailable ||
+                                      currentRun['can_stop'] != true
+                                  ? null
+                                  : _stopExecution,
+                          icon: const Icon(Icons.stop_circle_outlined),
+                          label: Text(
+                            _stopping ? 'Stopping automation…' : 'Stop',
+                          ),
+                        ),
+                      ..._vpsRunDetails(currentRun),
+                      if (_observationUnavailable && widget.connectVps != null)
+                        TextButton(
+                          onPressed:
+                              _busy || _choosing
+                                  ? null
+                                  : () => _connectVps(restoreAccess: true),
+                          child: const Text('Restore VPS access'),
+                        ),
+                    ], icon: Icons.monitor_heart_outlined)
+                  else if (view != null) ...[
                     if (configureFirst) configuration(view),
                     panel(statusTitle, [
+                      if (currentRun != null && currentRun['stale'] != true)
+                        const Text('No active VPS run'),
+                      if (currentRun?['stale'] == true)
+                        TextButton(
+                          onPressed:
+                              _busy || _choosing ? null : () => _run('open'),
+                          child: const Text('Refresh VPS status'),
+                        ),
                       if (assignmentReplaced) ...[
                         Text(
                           'Assignment replaced',
@@ -2082,7 +2181,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       ],
                       if (_supportsExecution &&
                           view['host_connection'] is Map) ...[
-                        if (!assignmentReplaced)
+                        if (!assignmentReplaced && currentRun == null)
                           Text(
                             switch (view['host_connection']['target']) {
                               'vps' =>
@@ -2097,7 +2196,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                        if (view['host_connection']['target'] == 'local') ...[
+                        if (view['host_connection']['target'] == 'local' &&
+                            currentRun == null) ...[
                           const SizedBox(height: 6),
                           const Text(
                             'Local execution requires this app to stay open.',
@@ -2117,7 +2217,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           ),
                           if (view['host_connection']['target'] != 'vps' &&
                               view['host_connection']['health'] ==
-                                  'setup_unconfirmed')
+                                  'setup_unconfirmed' &&
+                              currentRun == null)
                             Text(health, style: theme.textTheme.bodySmall),
                         ],
                         if (!assignmentReplaced &&
@@ -2171,6 +2272,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               ),
                               if (!assignmentReplaced &&
                                   view['host_connection']['saved'] == true &&
+                                  (currentRun == null ||
+                                      currentRun['stale'] == true) &&
                                   widget.manageVps != null)
                                 currentVpsRunButton(),
                             ],

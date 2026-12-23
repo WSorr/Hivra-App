@@ -178,7 +178,8 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       var connection = await _remote.connection(owner, record.pluginId!);
       if (grant?['executor'] == 'vps') {
         final assigned = connection;
-        if (assigned == null || assigned['executor_id'] != grant!['executor_id']) {
+        if (assigned == null ||
+            assigned['executor_id'] != grant!['executor_id']) {
           throw StateError(
             'Reconnect the assigned VPS before removing this package',
           );
@@ -275,13 +276,29 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     if (connection == null || installed.packageId != record.id) {
       throw StateError('Connect the VPS for this workspace first');
     }
-    return _remote.manageCurrentRun(
+    final result = await _remote.manageCurrentRun(
       connection,
       password: password,
       operation: operation,
       observed: observed,
       stillOwned: () => activeCapsuleRootHex() == owner,
     );
+    if (operation == VpsRunOperation.stop) {
+      final workspace = (owner, plugin);
+      final read = _vpsStatusReads[workspace];
+      if (read != null &&
+          read.binding['executor'] == null &&
+          mapEquals(
+            read.lastConfirmed?.view['token'] as Map?,
+            observed?['token'] as Map?,
+          )) {
+        _vpsStatusReads[workspace] = _VpsStatusRead(read.binding, (
+          receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+          view: result,
+        ));
+      }
+    }
+    return result;
   }
 
   Future<void> useWorkspaceOnline(WasmPluginRecord record) async {
@@ -440,6 +457,49 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     return read;
   }
 
+  Future<Map<String, dynamic>> _readSelectedVpsRun(
+    WasmPluginRecord record,
+    String owner,
+    Map<String, dynamic> connection,
+  ) async {
+    final plugin = record.pluginId!;
+    final workspace = (owner, plugin);
+    final read = _beginVpsStatusRead(workspace, {
+      'package_id': record.id,
+      'executor_id': connection['executor_id'],
+    }, connection);
+    Map<String, dynamic>? observed;
+    try {
+      observed = await manageWorkspaceVps(
+        record: record,
+        password: '',
+        operation: VpsRunOperation.view,
+        observed: null,
+      );
+    } catch (_) {
+      // The selected device key cannot confirm the run during an outage.
+    }
+    final selected = await _remote.connection(owner, plugin);
+    if (!identical(_vpsStatusReads[workspace], read) ||
+        activeCapsuleRootHex() != owner ||
+        !mapEquals(connection, selected)) {
+      throw StateError('VPS selection changed during observation');
+    }
+    if (observed == null) {
+      return {
+        'state': 'unavailable',
+        ...?read.lastConfirmed?.view,
+        'stale': true,
+        'can_stop': false,
+      };
+    }
+    read.lastConfirmed = (
+      receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+      view: observed,
+    );
+    return observed;
+  }
+
   @override
   Future<Map<String, dynamic>> runWorkspaceAction({
     required WasmPluginRecord record,
@@ -494,7 +554,8 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
               final binding = Map<String, dynamic>.from(
                 result['binding'] as Map,
               );
-              if (target['package_id'] != binding['package_id'] ||
+              if (grant['start_pending'] == true ||
+                  target['package_id'] != binding['package_id'] ||
                   target['package_digest'] != binding['package_digest']) {
                 // Recover a lost setup acknowledgement using the verified
                 // handoff in the status reply. This only saves transport metadata.
@@ -686,7 +747,33 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       };
     }
 
-    if (action == 'open') _vpsStatusReads.remove(workspace);
+    Map<String, dynamic>? currentRun;
+    if (action == 'open') {
+      if (c != null &&
+          c['selected'] == true &&
+          c['removal'] == null &&
+          record.capabilities.contains('workspace.schedule') &&
+          (grant == null || !workspaceExecutionIsActive(grant))) {
+        currentRun = await _readSelectedVpsRun(record, owner, c);
+        if (currentRun['state'] == 'running') {
+          return {
+            'title': record.displayName,
+            'fields': const [],
+            'actions': const [],
+            'current_vps_run': currentRun,
+            'host_connection': {
+              'target': 'vps',
+              'host': c['host'],
+              'port': c['port'],
+              'saved': true,
+              'health': currentRun['stale'] == true ? 'unavailable' : 'running',
+            },
+          };
+        }
+      } else {
+        _vpsStatusReads.remove(workspace);
+      }
+    }
     final view = await super.runWorkspaceAction(
       record: record,
       action: action,
@@ -695,6 +782,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
     return {
       ...view,
+      if (currentRun != null) 'current_vps_run': currentRun,
       'host_connection': {
         'target': 'local',
         'selected': c?['selected'] == true,
@@ -719,19 +807,11 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     if (activeCapsuleRootHex() != grant['owner']) {
       throw StateError('Capsule changed');
     }
-    // A replay also carries any revocation recorded while the VPS was unreachable.
-    final adoption = await _remote.request(connection, 'adopt', {
-      'checkpoint': await releaseWorkspaceToVps(
-        record,
-        executorId: connection['executor_id'] as String,
-      ),
-    });
-    if (const {
-      'replaced',
-      'not_started',
-    }.contains(adoption['runner']?['state'])) {
-      return adoption;
+    if (grant['revoked'] == true) {
+      throw StateError('Stop is pending or complete. Refresh the VPS run.');
     }
+    final observed = await _readAssignedStatus(grant, connection);
+    if (observed['runner']?['state'] != 'running') return observed;
     return _remote.request(connection, 'action', {
       'action': action,
       'settings': settings,
@@ -786,29 +866,61 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         allowRemoteRecoveryBinding: true,
       );
       if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
-      if (_isPreviousPackageAssignment(record, grant)) {
-        if (selected['executor_id'] != grant?['executor_id'] ||
-            credentialBindings == null ||
-            expectedRevision != grant?['revision']) {
-          throw StateError(_updatedPackageStart);
-        }
-        // Check the assigned target before changing the retained grant.
-        await _requireExecutionControls({
-          ...selected,
-          'package_id': selected['package_id'] ?? grant!['package_id'],
-          'package_digest':
-              selected['package_digest'] ?? grant!['package_digest'],
-        }, requireReplacement: true);
-        if (activeCapsuleRootHex() != owner) {
-          throw StateError('Capsule changed');
-        }
+      final replacingPackage = _isPreviousPackageAssignment(record, grant);
+      if (replacingPackage &&
+          (selected['executor_id'] != grant?['executor_id'] ||
+              credentialBindings == null ||
+              expectedRevision != grant?['revision'])) {
+        throw StateError(_updatedPackageStart);
       }
-      if (credentialBindings == null &&
-          expectedRevision != null &&
-          expectedRevision != grant?['revision']) {
-        throw StateError(
-          'Start authority changed; reopen the current permissions',
-        );
+      Map<String, dynamic>? expectedAssignment;
+      if (grant?['executor'] == 'vps') {
+        if (grant!['executor_id'] != selected['executor_id']) {
+          throw StateError(
+            'Reconnect or stop the assignment on its current VPS',
+          );
+        }
+        final status = await _readAssignedStatus(grant, selected);
+        final state = status['runner']?['state'];
+        if (state == 'running') {
+          final execution = status['execution'];
+          if (execution is! Map ||
+              execution['handoff_id'] != grant['handoff_id'] ||
+              execution['revision'] is! int) {
+            throw StateError(
+              'The current VPS assignment could not be confirmed',
+            );
+          }
+          if (grant['revoked'] == true && execution['revoked'] != true) {
+            throw StateError('Confirm Stop on the existing assignment first');
+          }
+          if (grant['start_pending'] == true) {
+            await confirmWorkspaceHandoff(
+              record,
+              grant,
+              () => _remote.rememberBinding(
+                selected,
+                Map<String, dynamic>.from(status['binding'] as Map),
+                digest: grant['package_digest'] as String,
+              ),
+            );
+            return await runWorkspaceAction(record: record, action: 'open');
+          }
+          if (credentialBindings == null &&
+              expectedRevision != null &&
+              expectedRevision != execution['revision'] &&
+              !_isPreviousPackageAssignment(record, grant)) {
+            throw StateError(
+              'The VPS permission changed. Refresh before Start.',
+            );
+          }
+          expectedAssignment = {
+            'handoff_id': execution['handoff_id'],
+            'revision': execution['revision'],
+          };
+        } else if (state != 'not_started') {
+          throw StateError('Open the current VPS run before replacing it');
+        }
       }
       Future<void> confirmDestination() async {
         if (!mapEquals(
@@ -819,9 +931,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         }
       }
 
-      // Start belongs to the current owner and selection, not the device that
-      // happened to install the previous server process. No old runner action.
-      await super.setWorkspaceExecution(
+      final request = await super.setWorkspaceExecution(
         record: record,
         enabled: true,
         expiresAtMs: expiresAtMs,
@@ -837,18 +947,13 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         releaseToExecutorId: selected['executor_id'] as String,
         authorizeRelease: confirmDestination,
       );
-      final checkpoint = await releaseWorkspaceToVps(
-        record,
-        executorId: selected['executor_id'] as String,
-      );
-      final candidate = Map<String, dynamic>.from(
-        checkpoint['execution'] as Map,
-      );
+      final candidate = Map<String, dynamic>.from(request['execution'] as Map);
       final acknowledged = await _remote.ensurePackage(
         selected,
         record,
         credentialBindings: credentialBindings,
-        checkpoint: checkpoint,
+        checkpoint: request,
+        expectedAssignment: expectedAssignment,
         authorize: () async {
           await confirmDestination();
           final current = await super.readWorkspaceExecution(
@@ -862,10 +967,10 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           if (activeCapsuleRootHex() != owner ||
               current?['revision'] != candidate['revision'] ||
               current?['handoff_id'] != candidate['handoff_id'] ||
-              current?['enabled'] != true ||
+              current?['start_pending'] != true ||
               current?['revoked'] == true ||
               installed.packageId != record.id ||
-              installed.packageDigestHex != checkpoint['package_digest']) {
+              installed.packageDigestHex != request['package_digest']) {
             throw StateError(
               'Start authority changed before server replacement',
             );
@@ -884,7 +989,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         () => _remote.rememberBinding(
           selected,
           acknowledged,
-          digest: checkpoint['package_digest'] as String,
+          digest: request['package_digest'] as String,
         ),
       );
       await _requireExecutionControls(connection, requireReplacement: true);
@@ -1001,6 +1106,11 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         });
         if (scopedHandoff != null &&
             response['runner']?['state'] == 'not_started') {
+          // A Start whose reply never arrived can still be in transit. An
+          // empty executor is not a receipt for ending that request.
+          if (grant['start_pending'] == true) {
+            throw StateError('The submitted Start has not been resolved');
+          }
           final controls = response['runner']?['execution_controls'];
           if (response['handoff_id'] != scopedHandoff ||
               controls is! int ||

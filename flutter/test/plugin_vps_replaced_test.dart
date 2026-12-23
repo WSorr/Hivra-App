@@ -176,6 +176,8 @@ void main() {
           tester,
           find.byKey(const ValueKey('workspace-current-vps-run')),
         );
+        await tester.tap(find.text('Owner access'));
+        await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('vps-current-run-password')),
           'isolated-owner',
