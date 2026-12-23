@@ -112,7 +112,10 @@ void main() {
       addTearDown(source.close);
       final server = await Fixture.create(headless: true);
       addTearDown(server.close);
-      expect((await Process.run('chmod', ['700', server.home.path])).exitCode, 0);
+      expect(
+        (await Process.run('chmod', ['700', server.home.path])).exitCode,
+        0,
+      );
       final local = source.runtime();
       final checkpoint = await local.setWorkspaceExecution(
         record: source.registry.record,
@@ -171,22 +174,35 @@ void main() {
       final before = await runtime.readWorkspaceExecution(record);
       final calls = <String>[];
       var renewBeforeStop = false;
+      var disconnected = false;
       final renewedExpiry = (before!['expires_at_ms'] as int) + 3600000;
-      final control = {
-        'plugin_id': record.pluginId,
-        'owner': 'f' * 64,
-        'executor_id': 'f' * 64,
-      };
-      Future<Map<String, dynamic>> operation(
-        VpsRunOperation action, [
-        Map<String, dynamic>? observed,
-      ]) => PluginWorkspaceRemoteService.currentRunFromOwnerChannel(
-        control,
-        operation: action,
-        observed: observed,
-        deviceAccess: true,
-        execute: (command, bytes) async {
+      final phone = await Fixture.create();
+      addTearDown(() => phone.home.delete(recursive: true));
+      final phoneDir = await phone.files.capsuleDirForHex(phone.owner);
+      await phone.files.writePluginState(
+        phoneDir,
+        record.pluginId!,
+        PluginWorkspaceRemoteService.connectionFile,
+        jsonEncode({
+          ...binding,
+          'executor_id': 'f' * 64,
+          'package_id': null,
+          'package_digest': null,
+          'host': 'server.example',
+          'port': 22,
+          'fingerprint': 'SHA256:${'A' * 43}',
+          'selected': true,
+        }),
+      );
+      final ports = UnusedWorkspacePorts();
+      final remote = PluginWorkspaceRemoteService(
+        files: phone.files,
+        vault: ports,
+        registry: phone.registry,
+        requestTransport: (connection, command, bytes) async {
+          expect(connection['executor_id'], 'f' * 64);
           expect(command, 'task');
+          if (disconnected) throw const SocketException('VPS is unavailable');
           final request =
               jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
           if (request['command'] != 'binding') {
@@ -213,12 +229,56 @@ void main() {
           );
         },
       );
-      final observed = await operation(VpsRunOperation.view);
+      final controller = PluginRuntimeModule(
+        registry: phone.registry,
+        sourceCatalog: const WasmPluginSourceCatalogService(),
+        pluginHostApi: phone.runtime().pluginHostApi,
+        uiLog: ports,
+        fileStore: phone.files,
+        secretVault: ports,
+        readActiveCapsuleRootHex: () => phone.owner,
+        workspaceRemote: remote,
+      );
+      Future<Map<String, dynamic>> open() => controller.runWorkspaceAction(
+        record: record,
+        action: 'open',
+        readOnly: true,
+      );
+      Future<Map<String, dynamic>> operation(
+        VpsRunOperation action, [
+        Map<String, dynamic>? observed,
+      ]) async {
+        if (action == VpsRunOperation.view) {
+          return (await open())['current_vps_run'] as Map<String, dynamic>;
+        }
+        return controller.manageWorkspaceVps(
+          record: record,
+          password: '',
+          operation: action,
+          observed: observed,
+        );
+      }
+
+      final workspace = await open();
+      expect(workspace['host_connection']['target'], 'vps');
+      expect(workspace['actions'], isEmpty);
+      expect(phone.actions, isEmpty);
+      expect(
+        await controller.readWorkspaceExecution(record, enforceHost: false),
+        isNull,
+      );
+      final observed = workspace['current_vps_run'] as Map<String, dynamic>;
       expect(calls, ['status']);
       expect(observed['state'], 'running');
       expect(observed['expires_at_ms'], before['expires_at_ms']);
       expect(await runtime.readWorkspaceExecution(record), before);
       expect(server.sends, 0);
+      disconnected = true;
+      final saved = await open();
+      expect(saved['host_connection']['health'], 'unavailable');
+      expect(saved['current_vps_run']['token'], observed['token']);
+      expect(saved['current_vps_run']['can_stop'], isFalse);
+      disconnected = false;
 
       await expectLater(
         operation(VpsRunOperation.stop, {
@@ -257,6 +317,11 @@ void main() {
       final grant = await runtime.readWorkspaceExecution(record);
       expect(grant?['revoked'], isTrue);
       expect(grant?['expires_at_ms'], renewedExpiry);
+      disconnected = true;
+      final savedStop = await operation(VpsRunOperation.view);
+      expect(savedStop['state'], 'idle');
+      expect(savedStop['token'], stopped['token']);
+      disconnected = false;
       await ownerChannel.close();
       final restarted = WorkspaceRunner(
         root: server.home,
@@ -539,8 +604,33 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(410, 840));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final serverCalls = <VpsRunOperation>[];
-    final clientCalls = <String>[];
+    var statusReads = 0;
     var disconnected = false;
+    var running = true;
+    const token = {'handoff_id': 'current run', 'revision': 1};
+    Future<Map<String, dynamic>> open() async {
+      statusReads++;
+      return {
+        ...presentation(),
+        'current_vps_run': {
+          'state': running ? 'running' : 'idle',
+          'summary': 'ALGO-USDT / 1H / 3 USDT',
+          'expires_at_ms': 1797177600000,
+          'last_checked_at_ms': 1797141600000,
+          'can_stop': running && !disconnected,
+          'stale': disconnected,
+          'token': token,
+        },
+        'host_connection': {
+          'target': running ? 'vps' : 'local',
+          'health': disconnected ? 'unavailable' : 'running',
+          'selected': true,
+          'saved': true,
+          'host': 'isolated.example',
+        },
+      };
+    }
+
     await tester.pumpWidget(
       MaterialApp(
         home: PluginWorkspaceScreen(
@@ -557,66 +647,52 @@ void main() {
           manageVps: (password, action, observed) async {
             expect(password, isEmpty);
             serverCalls.add(action);
-            if (disconnected) throw const SocketException('VPS is unavailable');
-            if (action == VpsRunOperation.stop) {
-              expect(observed?['summary'], 'ALGO-USDT / 1H / 3 USDT');
-              return {'state': 'idle'};
-            }
-            return {
-              'state': 'running',
-              'summary': 'ALGO-USDT / 1H / 3 USDT',
-              'expires_at_ms': 1797177600000,
-              'last_checked_at_ms': 1797141600000,
-              'can_stop': true,
-            };
+            expect(action, VpsRunOperation.stop);
+            expect(observed?['token'], token);
+            expect(disconnected, isFalse);
+            running = false;
+            return {'state': 'idle'};
           },
           runWorkspaceAction: (action, _) async {
-            clientCalls.add(action);
-            return {
-              ...presentation(),
-              'host_connection': {
-                'target': 'local',
-                'selected': true,
-                'saved': true,
-                'host': 'isolated.example',
-              },
-            };
+            expect(action, 'open');
+            return open();
           },
+          readWorkspaceStatus: open,
         ),
       ),
     );
     await tester.pumpAndSettle();
-    final button = find.byKey(const ValueKey('workspace-current-vps-run'));
-    await tester.ensureVisible(button);
-    await tester.tap(button);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Show run'));
-    await tester.pumpAndSettle();
+    final stop = find.byKey(const ValueKey('workspace-stop-vps-run'));
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(
+      find.byKey(const ValueKey('workspace-current-vps-run')),
+      findsNothing,
+    );
+    expect(find.text('Running on VPS'), findsOneWidget);
     expect(find.text('ALGO-USDT / 1H / 3 USDT'), findsOneWidget);
     expect(find.textContaining('Permission until'), findsOneWidget);
     expect(find.textContaining('Last cycle:'), findsOneWidget);
-    expect(serverCalls, [VpsRunOperation.view]);
-    expect(clientCalls, ['open']);
+    expect(stop.hitTestable(), findsOneWidget);
+    expect(serverCalls, isEmpty);
+    expect(statusReads, 1);
     disconnected = true;
-    await tester.tap(find.text('Refresh'));
+    await tester.pump(const Duration(seconds: 15));
     await tester.pumpAndSettle();
     expect(find.text('Stale data'), findsOneWidget);
     expect(find.text('ALGO-USDT / 1H / 3 USDT'), findsOneWidget);
-    expect(find.widgetWithText(OutlinedButton, 'Stop'), findsNothing);
+    expect(tester.widget<OutlinedButton>(stop).onPressed, isNull);
     disconnected = false;
-    await tester.tap(find.text('Refresh'));
+    await tester.pump(const Duration(seconds: 15));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Stop'));
+    expect(find.text('Stale data'), findsNothing);
+    await tester.tap(stop);
     await tester.pumpAndSettle();
-    expect(serverCalls, List.filled(3, VpsRunOperation.view));
+    expect(serverCalls, isEmpty);
     await tester.tap(find.widgetWithText(FilledButton, 'Stop automation'));
     await tester.pumpAndSettle();
     expect(find.text('No active VPS run'), findsOneWidget);
-    expect(serverCalls, [
-      ...List.filled(3, VpsRunOperation.view),
-      VpsRunOperation.stop,
-    ]);
-    expect(clientCalls, ['open']);
+    expect(serverCalls, [VpsRunOperation.stop]);
+    expect(stop, findsNothing);
   });
 
   for (final error in [

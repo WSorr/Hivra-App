@@ -138,11 +138,15 @@ while ordinary observation, Stop and removal remain bound to the current
 installation. The host connection metadata marks saved access separately from assignment
 health. Runtime installation and Start use the existing installation lock.
 
-**Current VPS run** uses the saved, pinned VPS address. Device enrollment with
-VPS owner access binds the device key to a Capsule and plugin. An enrolled
-device can read and stop their current assignment without copying its grant or
-using provider credentials. VPS owner authentication remains available for
-access recovery and device key removal. The host grant supplies the Stop
+Device enrollment with VPS owner access binds the device key to a Capsule and
+plugin. Opening the workspace on another enrolled device shows the current
+assignment from the selected VPS and offers Stop on the workspace screen.
+Observation uses the saved, pinned VPS address and the device key. The last
+confirmed assignment remains visible as stale during an outage, with Stop
+available again once its identity and revision can be confirmed. This path
+requires neither a copy of the grant nor provider credentials. VPS owner
+authentication remains available for access recovery and device key removal.
+The host grant supplies the Stop
 token and revocation receipt even when the package view fails. There is no
 adoption, local fallback, dependency on the initial device, or change to the
 original expiry. The server checks the observed handoff and revision under the

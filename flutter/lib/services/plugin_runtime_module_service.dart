@@ -276,13 +276,29 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     if (connection == null || installed.packageId != record.id) {
       throw StateError('Connect the VPS for this workspace first');
     }
-    return _remote.manageCurrentRun(
+    final result = await _remote.manageCurrentRun(
       connection,
       password: password,
       operation: operation,
       observed: observed,
       stillOwned: () => activeCapsuleRootHex() == owner,
     );
+    if (operation == VpsRunOperation.stop) {
+      final workspace = (owner, plugin);
+      final read = _vpsStatusReads[workspace];
+      if (read != null &&
+          read.binding['executor'] == null &&
+          mapEquals(
+            read.lastConfirmed?.view['token'] as Map?,
+            observed?['token'] as Map?,
+          )) {
+        _vpsStatusReads[workspace] = _VpsStatusRead(read.binding, (
+          receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+          view: result,
+        ));
+      }
+    }
+    return result;
   }
 
   Future<void> useWorkspaceOnline(WasmPluginRecord record) async {
@@ -439,6 +455,49 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
     _vpsStatusReads[workspace] = read;
     return read;
+  }
+
+  Future<Map<String, dynamic>> _readSelectedVpsRun(
+    WasmPluginRecord record,
+    String owner,
+    Map<String, dynamic> connection,
+  ) async {
+    final plugin = record.pluginId!;
+    final workspace = (owner, plugin);
+    final read = _beginVpsStatusRead(workspace, {
+      'package_id': record.id,
+      'executor_id': connection['executor_id'],
+    }, connection);
+    Map<String, dynamic>? observed;
+    try {
+      observed = await manageWorkspaceVps(
+        record: record,
+        password: '',
+        operation: VpsRunOperation.view,
+        observed: null,
+      );
+    } catch (_) {
+      // The selected device key cannot confirm the run during an outage.
+    }
+    final selected = await _remote.connection(owner, plugin);
+    if (!identical(_vpsStatusReads[workspace], read) ||
+        activeCapsuleRootHex() != owner ||
+        !mapEquals(connection, selected)) {
+      throw StateError('VPS selection changed during observation');
+    }
+    if (observed == null) {
+      return {
+        'state': 'unavailable',
+        ...?read.lastConfirmed?.view,
+        'stale': true,
+        'can_stop': false,
+      };
+    }
+    read.lastConfirmed = (
+      receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+      view: observed,
+    );
+    return observed;
   }
 
   @override
@@ -688,7 +747,33 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       };
     }
 
-    if (action == 'open') _vpsStatusReads.remove(workspace);
+    Map<String, dynamic>? currentRun;
+    if (action == 'open') {
+      if (c != null &&
+          c['selected'] == true &&
+          c['removal'] == null &&
+          record.capabilities.contains('workspace.schedule') &&
+          (grant == null || !workspaceExecutionIsActive(grant))) {
+        currentRun = await _readSelectedVpsRun(record, owner, c);
+        if (currentRun['state'] == 'running') {
+          return {
+            'title': record.displayName,
+            'fields': const [],
+            'actions': const [],
+            'current_vps_run': currentRun,
+            'host_connection': {
+              'target': 'vps',
+              'host': c['host'],
+              'port': c['port'],
+              'saved': true,
+              'health': currentRun['stale'] == true ? 'unavailable' : 'running',
+            },
+          };
+        }
+      } else {
+        _vpsStatusReads.remove(workspace);
+      }
+    }
     final view = await super.runWorkspaceAction(
       record: record,
       action: action,
@@ -697,6 +782,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
     return {
       ...view,
+      if (currentRun != null) 'current_vps_run': currentRun,
       'host_connection': {
         'target': 'local',
         'selected': c?['selected'] == true,
