@@ -3077,6 +3077,7 @@ void main() {
     'bootstrap',
     'update',
     'failedUpdate',
+    'interruptedUpdate',
     'signedUpdate',
     'equalWithDuplicate',
     'equalWithRollback',
@@ -3089,6 +3090,8 @@ void main() {
         final base = '${home.path}/runtime';
         final data = '${home.path}/data';
         final ssh = '${home.path}/ssh';
+        final startStage = '${home.path}/run/hivra-workspace-start';
+        await Directory('${home.path}/run').create();
         final commands = Directory('${home.path}/commands');
         await commands.create();
         await Directory(data).create();
@@ -3128,8 +3131,9 @@ void main() {
         final same = operation.startsWith('equal');
         final signed = operation == 'signedUpdate';
         final bootstrap = operation == 'bootstrap' || signed;
-        final update = operation == 'update' || operation == 'failedUpdate';
-        final failsReadiness = operation == 'failedUpdate';
+        final interrupted = operation == 'interruptedUpdate';
+        final failsReadiness = operation == 'failedUpdate' || interrupted;
+        final update = operation == 'update' || failsReadiness;
         final unit = File('${home.path}/service');
         final publisher = '${home.path}/publisher';
         String? signer;
@@ -3173,6 +3177,13 @@ void main() {
             '$base/current/hivra-workspace-runner.service',
           ).copy(unit.path);
           if (failsReadiness) protected[unit] = await unit.readAsBytes();
+          if (interrupted) {
+            await Directory('$base/current').rename('$base/previous');
+            await Directory('$base/staging').create();
+            await File(
+              '$base/staging/transfer',
+            ).writeAsString('partial upload');
+          }
         }
         if (same) {
           await Directory('$base/previous/bin').create(recursive: true);
@@ -3201,7 +3212,15 @@ void main() {
                   'if [ "\$1" = -s ]; then printf Linux; else printf x86_64; fi',
               'flock': 'exit 0',
               'systemctl': '''
+if [ "\$1" = is-enabled ]; then
+  [ -f "\$HIVRA_TEST_CONTROL_LOG.enabled" ]
+  exit \$?
+fi
 printf '%s\\n' "\$*" >> "\$HIVRA_TEST_CONTROL_LOG"
+case "\$1" in
+  enable) touch "\$HIVRA_TEST_CONTROL_LOG.enabled" ;;
+  disable) rm -f "\$HIVRA_TEST_CONTROL_LOG.enabled" ;;
+esac
 if [ "\$1" = start ] && grep -Fxq 'candidate runtime' '$base/current/bin/hivra-workspace-runner'; then
   if [ '${failsReadiness ? 1 : 0}' = 1 ]; then exit 1; fi
 fi''',
@@ -3230,6 +3249,7 @@ fi''',
               )
               .replaceAll('/opt/hivra-workspace', base)
               .replaceAll('/var/lib/hivra-workspace', data)
+              .replaceAll('/run/hivra-workspace-start', startStage)
               .replaceAll('/root/.ssh', ssh)
               .replaceAll(
                 '/etc/systemd/system/hivra-workspace-runner.service',
@@ -3253,7 +3273,8 @@ fi''',
             'archive_required': true,
           });
           expect(await calls.readAsString(), isEmpty);
-          expect(Directory('$base/staging').existsSync(), isFalse);
+          expect(Directory('$base/staging').existsSync(), interrupted);
+          if (bootstrap) expect(Directory(base).existsSync(), isFalse);
           result = await install(withArchive: true);
         }
         if (failsReadiness) {
@@ -3273,6 +3294,7 @@ fi''',
             );
           }
           expect(Directory('$base/staging').existsSync(), isFalse);
+          expect(Directory('$base/previous').existsSync(), isFalse);
           expect(File('$base/current/control.next').existsSync(), isFalse);
           return;
         }
@@ -3283,6 +3305,31 @@ fi''',
           await keys.readAsString(),
           contains('hivra-workspace-${'f' * 64}'),
         );
+        Future<({int exitCode, String output, String errors})> runControl(
+          String command,
+          String input, {
+          String? executor,
+        }) async {
+          final process = await Process.start(
+            '$base/control',
+            [executor ?? 'f' * 64],
+            environment: {
+              'PATH': '${commands.path}:${Platform.environment['PATH']}',
+              'HIVRA_TEST_CONTROL_LOG': calls.path,
+              'SSH_ORIGINAL_COMMAND': command,
+            },
+          );
+          final output = process.stdout.transform(utf8.decoder).join();
+          final errors = process.stderr.transform(utf8.decoder).join();
+          process.stdin.write(input);
+          await process.stdin.close();
+          return (
+            exitCode: await process.exitCode,
+            output: await output,
+            errors: await errors,
+          );
+        }
+
         if (signed) {
           final control = File('$base/control');
           final binding = File('$data/runner.json');
@@ -3304,6 +3351,15 @@ fi''',
           ]) {
             protected[file] = await file.readAsBytes();
           }
+          await control.writeAsString(
+            '#!/bin/sh\npayload=$base/.start.payload\n',
+          );
+          final beforeRestore = await calls.readAsString();
+          final restored = await install(withArchive: false);
+          expect(restored.exitCode, 0, reason: '${restored.stderr}');
+          expect(jsonDecode(restored.stdout as String), {'connected': true});
+          expect(await calls.readAsString(), beforeRestore);
+          expect(await control.readAsBytes(), protected[control]);
           List<int> candidate({String? service}) => pack({
             ...buildFiles,
             'bin/hivra-workspace-runner': 'signed replacement',
@@ -3332,22 +3388,13 @@ fi''',
             List<int> signature, {
             String? executor,
           }) async {
-            final process = await Process.start(
-              control.path,
-              [executor ?? 'f' * 64],
-              environment: {
-                'PATH': '${commands.path}:${Platform.environment['PATH']}',
-                'HIVRA_TEST_CONTROL_LOG': calls.path,
-                'SSH_ORIGINAL_COMMAND': 'update-runtime',
-              },
+            final result = await runControl(
+              'update-runtime',
+              '${base64Encode(signature)}\n${base64Encode(archive)}\n',
+              executor: executor,
             );
-            final output = process.stdout.transform(utf8.decoder).join();
-            final errors = process.stderr.transform(utf8.decoder).join();
-            process.stdin.writeln(base64Encode(signature));
-            process.stdin.writeln(base64Encode(archive));
-            await process.stdin.close();
-            expect(await process.exitCode, 0, reason: await errors);
-            return Map<String, dynamic>.from(jsonDecode(await output) as Map);
+            expect(result.exitCode, 0, reason: result.errors);
+            return Map<String, dynamic>.from(jsonDecode(result.output) as Map);
           }
 
           final before = await calls.readAsString();
@@ -3366,6 +3413,7 @@ fi''',
           expect(await calls.readAsString(), before);
           final receipt = {'runtime_sha256': sha256.convert(next).toString()};
           expect(await apply(next, signature), receipt);
+          expect(Directory('$base/previous').existsSync(), isFalse);
           expect(await apply(next, signature), receipt);
           expect(
             await File(
@@ -3373,12 +3421,7 @@ fi''',
             ).readAsString(),
             'signed replacement',
           );
-          expect(
-            await File(
-              '$base/previous/bin/hivra-workspace-runner',
-            ).readAsString(),
-            'candidate runtime',
-          );
+          expect(Directory('$base/previous').existsSync(), isFalse);
           expect(
             (await calls.readAsLines()).where(
               (call) => call.startsWith('stop '),
@@ -3428,26 +3471,77 @@ fi''',
             expect(File('$data/credentials.json').existsSync(), isFalse);
             // The fake check-setup command fails. Even this early rejection
             // must not call Stop or leave the request contents on disk.
-            final rejected = await Process.run(
-              '$base/control',
-              ['f' * 64],
-              environment: {
-                'PATH': '${commands.path}:${Platform.environment['PATH']}',
-                'SSH_ORIGINAL_COMMAND': 'setup-checked',
-                'HIVRA_TEST_CONTROL_LOG': calls.path,
-              },
+            await Directory(startStage).create();
+            await File('$startStage/stale').writeAsString('interrupted check');
+            final legacyUpload = File('$base/.start.payload');
+            await legacyUpload.writeAsString('obsolete upload');
+            final rejected = await runControl(
+              'setup-checked',
+              'rejected input',
             );
-            expect(rejected.exitCode, 0, reason: '${rejected.stderr}');
-            expect(jsonDecode(rejected.stdout as String), {
-              'error': 'start_rejected',
-            });
+            expect(rejected.exitCode, 0, reason: rejected.errors);
+            expect(jsonDecode(rejected.output), {'error': 'start_rejected'});
             expect(await calls.readAsString(), serviceCalls);
-            expect(
-              await Directory(base).list().any(
-                (file) => file.uri.pathSegments.last.startsWith('.start.'),
-              ),
-              isFalse,
-            );
+            expect(Directory(startStage).existsSync(), isFalse);
+            expect(legacyUpload.existsSync(), isFalse);
+
+            final assignment = File('$data/runner.json');
+            final binding = jsonEncode({'executor_id': 'f' * 64});
+            await File('${commands.path}/runuser').writeAsString('''
+#!/bin/sh
+shift 3
+exec "\$@"
+''');
+            await File(
+              '$base/current/bin/hivra-workspace-runner',
+            ).writeAsString('''
+#!/bin/sh
+set -eu
+case "\$1" in
+  check-setup)
+    [ "\$(cat)" = 'candidate upload' ]
+    [ "\$TMPDIR" = '$startStage/check' ]
+    [ -d "\$2" ]
+    printf 'prepared' >"\$TMPDIR/candidate"
+    ;;
+  setup)
+    [ "\$(cat)" = 'candidate upload' ]
+    [ -f '$startStage/check/candidate' ]
+    printf '%s' '$binding' >'${assignment.path}'
+    printf '%s' '$binding'
+    ;;
+  request)
+    [ "\$HIVRA_WORKSPACE_COMMAND" = forget ]
+    printf '%s' '$binding'
+    ;;
+  *) exit 64 ;;
+esac
+''');
+            for (var iteration = 0; iteration < 2; iteration++) {
+              await calls.writeAsString('');
+              final started = await runControl(
+                'setup-checked',
+                'candidate upload',
+              );
+              expect(started.exitCode, 0, reason: started.errors);
+              expect(started.output, binding);
+              expect(await assignment.readAsString(), binding);
+              expect(Directory(startStage).existsSync(), isFalse);
+              expect(await calls.readAsLines(), [
+                if (iteration == 1) 'enable hivra-workspace-runner.service',
+                'stop hivra-workspace-runner.service',
+                'start hivra-workspace-runner.service',
+              ]);
+              if (iteration == 0) {
+                final forgotten = await runControl(
+                  'uninstall',
+                  'remove assignment',
+                );
+                expect(forgotten.exitCode, 0, reason: forgotten.errors);
+                expect(forgotten.output, binding);
+                expect(Directory(data).existsSync(), isFalse);
+              }
+            }
           } else {
             expect(
               serviceCalls,
@@ -3457,6 +3551,8 @@ fi''',
               serviceCalls,
               contains('start hivra-workspace-runner.service'),
             );
+            expect(Directory('$base/staging').existsSync(), isFalse);
+            expect(Directory('$base/previous').existsSync(), isFalse);
             for (final f in protected.entries.where(
               (e) => e.key.path.startsWith(data),
             )) {
