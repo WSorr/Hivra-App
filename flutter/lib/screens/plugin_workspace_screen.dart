@@ -90,6 +90,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   _StartResult? _startResult;
   String? _startReason;
   String _requested = '';
+  bool _startIncludesDraft = false;
   bool _busy = false;
   bool _stopping = false;
   bool _refreshingStatus = false;
@@ -194,6 +195,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     ];
     setState(() {
       _startResult = _StartResult.sending;
+      _startIncludesDraft = settings.isNotEmpty;
       _requested = selection.take(2).join(' · ');
       _startReason = null;
     });
@@ -453,7 +455,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           connection?['health'] == 'running' &&
           view['execution']?['running'] == true) {
         _startResult = _StartResult.confirmed;
-        keepDraft = false;
+        keepDraft = !_startIncludesDraft;
       } else {
         _startResult = _StartResult.checking;
       }
