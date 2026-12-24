@@ -28,9 +28,9 @@ Future<Map<String, dynamic>> legacyVpsCheckpoint({
   final pluginId = record.pluginId!;
   final directory = await files.capsuleDirForHex(owner);
   const grantFile = 'workspace-execution.v1.json';
-  final grant = jsonDecode(
-    (await files.readPluginState(directory, pluginId, grantFile))!,
-  ) as Map<String, dynamic>;
+  final grant =
+      jsonDecode((await files.readPluginState(directory, pluginId, grantFile))!)
+          as Map<String, dynamic>;
   if (grant['executor'] == 'local') {
     grant['executor'] = 'vps';
     grant['executor_id'] = executorId;
