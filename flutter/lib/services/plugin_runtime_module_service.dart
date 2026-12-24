@@ -741,6 +741,9 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           if (retainedStatus != null)
             'last_observed_at_ms': retainedStatus.receivedAtMs,
           if (previousPackage) 'package_updated': true,
+          if (grant['start_pending'] == true &&
+              (unavailable != null || result?['runner']?['state'] != 'running'))
+            'start_pending': true,
           if (revocationUnconfirmed) 'revocation_unconfirmed': true,
           'observation_error': result?['observation_error'],
         },
@@ -948,52 +951,61 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         authorizeRelease: confirmDestination,
       );
       final candidate = Map<String, dynamic>.from(request['execution'] as Map);
-      final acknowledged = await _remote.ensurePackage(
-        selected,
-        record,
-        credentialBindings: credentialBindings,
-        checkpoint: request,
-        expectedAssignment: expectedAssignment,
-        authorize: () async {
-          await confirmDestination();
-          final current = await super.readWorkspaceExecution(
-            record,
-            ownerCapsuleHex: owner,
-            enforceHost: false,
-          );
-          final installed = await registry.resolveRuntimeBinding(
-            record.pluginId!,
-          );
-          if (activeCapsuleRootHex() != owner ||
-              current?['revision'] != candidate['revision'] ||
-              current?['handoff_id'] != candidate['handoff_id'] ||
-              current?['start_pending'] != true ||
-              current?['revoked'] == true ||
-              installed.packageId != record.id ||
-              installed.packageDigestHex != request['package_digest']) {
-            throw StateError(
-              'Start authority changed before server replacement',
+      var unapplied = false;
+      try {
+        final acknowledged = await _remote.ensurePackage(
+          selected,
+          record,
+          credentialBindings: credentialBindings,
+          checkpoint: request,
+          expectedAssignment: expectedAssignment,
+          authorize: () async {
+            await confirmDestination();
+            final current = await super.readWorkspaceExecution(
+              record,
+              ownerCapsuleHex: owner,
+              enforceHost: false,
             );
-          }
-        },
-        onUnapplied:
-            () => restoreUnappliedWorkspaceStart(
+            final installed = await registry.resolveRuntimeBinding(
+              record.pluginId!,
+            );
+            if (activeCapsuleRootHex() != owner ||
+                current?['revision'] != candidate['revision'] ||
+                current?['handoff_id'] != candidate['handoff_id'] ||
+                current?['start_pending'] != true ||
+                current?['revoked'] == true ||
+                installed.packageId != record.id ||
+                installed.packageDigestHex != request['package_digest']) {
+              throw StateError(
+                'Start authority changed before server replacement',
+              );
+            }
+          },
+          onUnapplied: () async {
+            unapplied = true;
+            await restoreUnappliedWorkspaceStart(
               record,
               candidate: candidate,
               previous: grant,
-            ),
-      );
-      final connection = await confirmWorkspaceHandoff(
-        record,
-        candidate,
-        () => _remote.rememberBinding(
-          selected,
-          acknowledged,
-          digest: request['package_digest'] as String,
-        ),
-      );
-      await _requireExecutionControls(connection, requireReplacement: true);
-      return await runWorkspaceAction(record: record, action: 'open');
+            );
+          },
+        );
+        final connection = await confirmWorkspaceHandoff(
+          record,
+          candidate,
+          () => _remote.rememberBinding(
+            selected,
+            acknowledged,
+            digest: request['package_digest'] as String,
+          ),
+        );
+        await _requireExecutionControls(connection, requireReplacement: true);
+        return await runWorkspaceAction(record: record, action: 'open');
+      } catch (error) {
+        if (unapplied) rethrow;
+        // A missing reply cannot revoke the candidate or authorize a retry.
+        throw VpsStartUnconfirmed(error);
+      }
     } finally {
       _startingVpsWorkspaces.remove(key);
     }
