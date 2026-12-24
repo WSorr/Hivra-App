@@ -18,6 +18,49 @@ import 'package:crypto/crypto.dart';
 
 import '../../bin/plugin_workspace_runner.dart';
 
+/// Materializes an existing handoff so current readers can exercise recovery.
+Future<Map<String, dynamic>> legacyVpsCheckpoint({
+  required CapsuleFileStore files,
+  required String owner,
+  required WasmPluginRecord record,
+  required String executorId,
+}) async {
+  final pluginId = record.pluginId!;
+  final directory = await files.capsuleDirForHex(owner);
+  const grantFile = 'workspace-execution.v1.json';
+  final grant =
+      jsonDecode((await files.readPluginState(directory, pluginId, grantFile))!)
+          as Map<String, dynamic>;
+  if (grant['executor'] == 'local') {
+    grant['executor'] = 'vps';
+    grant['executor_id'] = executorId;
+    grant['handoff_id'] = '1' * 64;
+    grant['revision'] = (grant['revision'] as int) + 1;
+    await files.writePluginState(
+      directory,
+      pluginId,
+      grantFile,
+      jsonEncode(grant),
+    );
+  }
+  return {
+    'owner': owner,
+    'plugin_id': pluginId,
+    'package_digest': grant['package_digest'],
+    'execution': grant,
+    'workspace': await files.readPluginState(
+      directory,
+      pluginId,
+      'workspace.v1.json',
+    ),
+    'effects': await files.readPluginState(
+      directory,
+      pluginId,
+      'external_effects.v1.json',
+    ),
+  };
+}
+
 // Run with Dart as well as Flutter: the executor must not depend on dart:ui,
 // mobile vaults, Chat or Moltbook, even when using an unrelated package shape.
 Future<void> main(List<String> args) async {
@@ -1296,8 +1339,10 @@ Future<void> _checkProductionProcess(
       record: sourceRecord,
       action: 'open',
     );
-    final checkpoint = await sourceRuntime.releaseWorkspaceToVps(
-      sourceRecord,
+    final checkpoint = await legacyVpsCheckpoint(
+      files: sourceFiles,
+      owner: owner,
+      record: sourceRecord,
       executorId: config['executor_id'] as String,
     );
     final effectsBefore = await files.readPluginState(
