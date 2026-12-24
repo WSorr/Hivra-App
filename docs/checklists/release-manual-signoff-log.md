@@ -5,7 +5,9 @@ exercised before GitHub publication.
 
 Automated preflight and deterministic fixtures do not satisfy this log. Add a
 row only after installing or launching the packaged artifact for that exact
-platform and completing the platform release checklist.
+platform and completing the platform release checklist. In each platform's
+`Notes`, record the owner's action and the result observed for each changed
+workflow.
 
 Rows describe the conditions when the exact artifact was exercised. Notes
 written before promotion may say unpublished or pending Discovery; they are

@@ -42,6 +42,12 @@ identity, replacement and grants continue to use `plugin_id` and package digest.
 Older manifests retain their derived label. Names do not add an API operation
 or require product-name mappings in Capsule.
 
+A manifest may declare `"icon_path": "plugin/icon.png"`. The ZIP must then
+contain a static PNG at that path, up to 512 KiB and 512 pixels per side.
+The host validates the image before installation and caches it by the
+package's SHA-256 digest. Without `icon_path`, the launcher shows a generic
+icon. Icons grant no capabilities.
+
 ### Responsibilities
 
 | Owner | Responsibility |

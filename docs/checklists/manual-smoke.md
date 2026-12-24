@@ -23,11 +23,14 @@ it explicitly. Changing operator does not reuse evidence from a different
 artifact or source commit. Record the mode in the task conversation before
 continuing.
 
-After completing this checklist, record the result in:
+Exercise every changed workflow through the app on both platforms using
+the exact macOS ZIP and Android APK intended for publication. For upgrades,
+use an existing test installation and check that data and permissions carry
+over as intended. For external actions, verify the result with the approved
+test service and check that retries produce no duplicates.
 
-```bash
-docs/checklists/release-manual-signoff-log.md
-```
+Mark Manual Smoke as `PASS` in the [signoff log](release-manual-signoff-log.md)
+only when all required workflows pass on that package.
 
 Use the approved Capsule/data scope; this checklist does not itself authorize
 extra test Capsules, backups, emulators or changes to working owner data. Record

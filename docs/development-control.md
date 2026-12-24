@@ -68,10 +68,11 @@ the lifecycle.
 
 ### 4. Work in one bounded product outcome
 
-Every pass names one user-visible outcome, the owner that changes, and the
-evidence that proves it. Do not split one journey into status-only passes,
-release candidates, or speculative framework work. V2 remains design-only until
-an explicit migration unit is activated.
+Name one user-visible outcome, who owns it and what must be preserved.
+Describe the starting state, the action and how the person can verify the
+result. Do not split one journey into status-only passes, release candidates,
+or speculative framework work. V2 remains design-only until an explicit
+migration unit is activated.
 
 Define relevant failure, restart and replacement behavior before implementation.
 Iterate with focused tests; validate the finished scope through required gates
@@ -84,9 +85,11 @@ changed behavior or missing evidence required by the declared matrix.
 2. `flutter analyze` and the relevant Rust/package checks.
 3. `tools/review/review_all.sh` and the matching security/architecture gates.
 4. A clean exact packaged artifact from the guarded release path.
-5. Manual smoke for the user journey, including restart and failure recovery
-   when the change affects persistence, credentials, or external effects.
-6. Release signoff and publication only after the exact artifact smoke passes.
+5. [Manual smoke](checklists/manual-smoke.md) for each changed workflow,
+   including restart and failure recovery when the change affects persistence,
+   credentials, or external effects.
+6. Publish the exact macOS ZIP and Android APK only after both pass manual
+   smoke and receive signoff.
 
 Tests prove semantics; they do not prove product acceptance. Never call a
 build a release candidate before its source, runner, artifact digest, and smoke
@@ -137,6 +140,9 @@ Do not duplicate a fact in multiple current documents. When a contract changes,
 update its owner and the routing entry in `docs/README.md` in the same pass.
 
 ### 8. Stop conditions are explicit
+
+For timed acceptance, verify that the task is running before starting the
+clock. Report a failed prerequisite immediately.
 
 Stop and report a concrete blocker when the exact package cannot be built,
 Keychain or signing identity is unavailable, the matching runner is missing,

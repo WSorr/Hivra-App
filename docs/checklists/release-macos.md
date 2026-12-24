@@ -3,10 +3,11 @@
 Use this checklist before publishing any macOS build to testers or end users.
 
 Publishing is blocked until this checklist is reflected in
-`docs/checklists/release-manual-signoff-log.md` and validated with:
+[the signoff log](release-manual-signoff-log.md). Validate the row with
+`tag` set to the build tag and `channel` set to `test` or `public`:
 
 ```bash
-tools/release/check_manual_release_signoff.sh --build-tag <version-tag> --platform macOS --channel <test|public>
+tools/release/check_manual_release_signoff.sh --build-tag "$tag" --platform macOS --channel "$channel"
 ```
 
 ## Build
@@ -75,7 +76,7 @@ universal `arm64` + `x86_64` artifact checks remain mandatory.
 ## Publish
 
 - [ ] Manual macOS signoff row was recorded in `docs/checklists/release-manual-signoff-log.md`.
-- [ ] Manual macOS signoff was validated with `tools/release/check_manual_release_signoff.sh --build-tag <version-tag> --platform macOS --channel <test|public>`.
+- [ ] The command above confirmed the macOS signoff for this build and channel.
 - [ ] Correct Git tag exists on the intended commit.
 - [ ] GitHub publication used `tools/release/publish_github_release.sh` after both macOS and Android signoff rows existed.
 - [ ] GitHub Release assets match the latest local artifacts.
