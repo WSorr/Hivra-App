@@ -31,6 +31,7 @@ import 'package:hivra_app/services/wasm_plugin_runtime_service.dart';
 import 'package:hivra_app/services/wasm_plugin_source_catalog_service.dart';
 
 import '../bin/plugin_workspace_runner.dart';
+import 'fixtures/plugin_workspace_headless_probe.dart' show legacyVpsCheckpoint;
 
 void main() {
   test('owner recovery removes only the initiating Hivra SSH key', () async {
@@ -363,8 +364,10 @@ void main() {
         final executor = 'e' * 64;
         final local = source.runtime();
         await source.enable();
-        final checkpoint = await local.releaseWorkspaceToVps(
-          record,
+        final checkpoint = await legacyVpsCheckpoint(
+          files: source.files,
+          owner: source.owner,
+          record: record,
           executorId: executor,
         );
         final vps = server.runtime(
@@ -993,8 +996,10 @@ void main() {
           releaseToExecutorId: executorId,
           settings: assignedSettings,
         );
-        final checkpoint = await local.releaseWorkspaceToVps(
-          old,
+        final checkpoint = await legacyVpsCheckpoint(
+          files: f.files,
+          owner: f.owner,
+          record: old,
           executorId: executorId,
         );
         final oldBinding = <String, dynamic>{
@@ -1745,8 +1750,10 @@ void main() {
           (await registry.resolveRuntimeBinding(plugin)).packageDigestHex!;
       server.registry.digest = source.registry.digest;
       await source.enable();
-      final checkpoint = await source.runtime().releaseWorkspaceToVps(
-        record,
+      final checkpoint = await legacyVpsCheckpoint(
+        files: source.files,
+        owner: source.owner,
+        record: record,
         executorId: executor,
       );
       final handoff = checkpoint['execution']['handoff_id'];
@@ -2453,8 +2460,10 @@ void main() {
             record: f.registry.record,
             action: 'open',
           );
-          final checkpoint = await local.releaseWorkspaceToVps(
-            f.registry.record,
+          final checkpoint = await legacyVpsCheckpoint(
+            files: f.files,
+            owner: f.owner,
+            record: f.registry.record,
             executorId: 'e' * 64,
           );
           if (fault == 'replacement') f.registry.digest = 'c' * 64;
@@ -2539,8 +2548,10 @@ void main() {
           );
           // Reopen the custody owner: recovery must carry the revoked grant,
           // not the old active permission, while preserving opaque evidence.
-          final recovered = await f.runtime().releaseWorkspaceToVps(
-            f.registry.record,
+          final recovered = await legacyVpsCheckpoint(
+            files: f.files,
+            owner: f.owner,
+            record: f.registry.record,
             executorId: 'e' * 64,
           );
           expect(recovered['execution']['enabled'], isFalse);
@@ -2624,8 +2635,10 @@ void main() {
             },
           ],
         );
-        final checkpoint = await local.releaseWorkspaceToVps(
-          f.registry.record,
+        final checkpoint = await legacyVpsCheckpoint(
+          files: f.files,
+          owner: f.owner,
+          record: f.registry.record,
           executorId: 'e' * 64,
         );
         final directory = await serverFiles.files.capsuleDirForHex(
@@ -3075,8 +3088,10 @@ void main() {
           record: source.registry.record,
           action: 'open',
         );
-        final checkpoint = await local.releaseWorkspaceToVps(
-          source.registry.record,
+        final checkpoint = await legacyVpsCheckpoint(
+          files: source.files,
+          owner: source.owner,
+          record: source.registry.record,
           executorId: 'e' * 64,
         );
         runtime = server.runtime(
@@ -3937,8 +3952,10 @@ esac
       final f = await Fixture.create();
       addTearDown(f.close);
       await f.enable();
-      await f.runtime().releaseWorkspaceToVps(
-        f.registry.record,
+      await legacyVpsCheckpoint(
+        files: f.files,
+        owner: f.owner,
+        record: f.registry.record,
         executorId: 'e' * 64,
       );
       final before = await f.state();
@@ -3984,8 +4001,10 @@ esac
       addTearDown(f.close);
       await f.enable();
       final runtime = f.runtime();
-      await runtime.releaseWorkspaceToVps(
-        f.registry.record,
+      await legacyVpsCheckpoint(
+        files: f.files,
+        owner: f.owner,
+        record: f.registry.record,
         executorId: 'e' * 64,
       );
       final before = await f.state();
