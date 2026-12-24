@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import '../services/plugin_capability_dispatcher.dart';
-import '../services/plugin_workspace_remote_service.dart' show VpsRunOperation;
+import '../services/plugin_workspace_remote_service.dart'
+    show VpsRunOperation, VpsStartUnconfirmed, VpsStartRejected;
 
 import 'package:flutter/material.dart';
 
@@ -73,6 +74,8 @@ class PluginWorkspaceScreen extends StatefulWidget {
   State<PluginWorkspaceScreen> createState() => _PluginWorkspaceScreenState();
 }
 
+enum _StartResult { sending, checking, confirmed, rejected }
+
 class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     with WidgetsBindingObserver {
   static const _permissionDurationError =
@@ -83,6 +86,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   Map<String, dynamic>? _view;
   ({Map<String, dynamic> run, int viewedAt})? _currentVpsRun;
   String? _error;
+  final _scroll = ScrollController();
+  _StartResult? _startResult;
+  String? _startReason;
+  String _requested = '';
   bool _busy = false;
   bool _stopping = false;
   bool _refreshingStatus = false;
@@ -109,6 +116,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   @override
   void dispose() {
     _refresh?.cancel();
+    _scroll.dispose();
     WidgetsBinding.instance.removeObserver(this);
     for (final controller in _fields.values) {
       controller.dispose();
@@ -124,6 +132,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
 
   bool _canPollStatus(Map<String, dynamic>? view) {
     if (view == null) return false;
+    if (_checkingStart && widget.readWorkspaceStatus != null) return true;
     final connection = view['host_connection'];
     if (connection?['target'] == 'vps') {
       if (connection['revocation_unconfirmed'] == true) return false;
@@ -169,6 +178,27 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         _ => _fields[raw['id']]!.text.trim(),
       },
   };
+
+  bool get _checkingStart => _startResult == _StartResult.checking;
+
+  bool get _waitingForStart =>
+      _checkingStart || _startResult == _StartResult.sending;
+
+  void _sendingStart(Map<String, dynamic> settings) {
+    final selection = [
+      for (final field in (_view!['fields'] as List).cast<Map>())
+        if (field['type'] == 'choice' &&
+            field['advanced'] != true &&
+            settings.containsKey(field['id']))
+          settings[field['id']],
+    ];
+    setState(() {
+      _startResult = _StartResult.sending;
+      _requested = selection.take(2).join(' · ');
+      _startReason = null;
+    });
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+  }
 
   bool get _remoteSelected => _selectsVps(_view);
 
@@ -338,6 +368,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           if (!granted) return;
           view = _view!;
         } else {
+          if (_remoteSelected) _sendingStart(settings);
           view = await configure(
             enabled: true,
             expiresAtMs:
@@ -370,6 +401,26 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     } catch (error) {
       if (!canPresent()) return;
       setState(() {
+        if (hostAction == 'workspace.start' && _remoteSelected) {
+          if (error is VpsStartUnconfirmed) {
+            _startResult = _StartResult.checking;
+            _refresh ??= Timer.periodic(
+              const Duration(seconds: 15),
+              (_) => _refreshVisibleStatus(),
+            );
+          } else {
+            _startResult = _StartResult.rejected;
+            _startReason = switch (error) {
+              VpsStartRejected() =>
+                'The VPS rejected the new configuration during validation. The previous run was kept. Review the settings and permissions.',
+              SocketException() || TimeoutException() =>
+                'Could not reach the VPS to verify the current run. Start was not sent.',
+              StateError() => error.message,
+              _ => _describeError(error),
+            };
+          }
+          return;
+        }
         _error = _describeError(error);
         if (action == 'open' ||
             (_remoteSelected && error is! FormatException)) {
@@ -394,6 +445,19 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     bool observationFailed = false,
   }) {
     final unavailable = observationFailed || _isSavedView(view);
+    final connection = view['host_connection'];
+    if (connection?['start_pending'] == true) {
+      _startResult = _StartResult.checking;
+    } else if (_waitingForStart) {
+      if (!unavailable &&
+          connection?['health'] == 'running' &&
+          view['execution']?['running'] == true) {
+        _startResult = _StartResult.confirmed;
+        keepDraft = false;
+      } else {
+        _startResult = _StartResult.checking;
+      }
+    }
     final needsChoices = _needsNewVpsChoices(view, unavailable);
     final neededChoices = _needsVpsChoices;
     final sameVps = _vpsAddress(_view) == _vpsAddress(view);
@@ -491,6 +555,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     setState(() {
       _busy = true;
       _stopping = true;
+      _startResult = null;
       _actionResultVisible = false;
     });
     try {
@@ -1394,6 +1459,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       return false;
     }
     if (forChoice) return true;
+    if (scope?['start_action'] != null && _remoteSelected) {
+      _sendingStart(settings);
+    }
     final additions = <Map<String, String>>[];
     final targets = <(String, String)>[];
     for (final entry in declarations.entries) {
@@ -1835,6 +1903,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
               ? () => _run(action['id'] as String)
               : _busy ||
                   _choosing ||
+                  (_checkingStart && action['host'] == 'workspace.start') ||
                   (_startsWithDraft(action) && missingVpsChoices.isNotEmpty)
               ? null
               : () => _run(action['id'] as String);
@@ -1895,6 +1964,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     Widget configuration(
       Map<String, dynamic> view,
     ) => panel(configurationTitle, [
+      if (_remoteSelected && startInConfiguration != null) ...[
+        Text('Settings for the next Start', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 12),
+      ],
       if (fields.isEmpty && confirmedFields.isNotEmpty && !showSavedSettings)
         ...confirmedSettings(),
       LayoutBuilder(
@@ -2010,12 +2083,35 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 1040),
               child: ListView(
+                controller: _scroll,
                 padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
                 children: [
                   if (_busy)
                     const Padding(
                       padding: EdgeInsets.only(bottom: 16),
                       child: LinearProgressIndicator(),
+                    ),
+                  if (_startResult case final result?)
+                    panel(
+                      switch (result) {
+                        _StartResult.sending => 'Sending Start to VPS…',
+                        _StartResult.checking => 'Start not yet confirmed',
+                        _StartResult.confirmed => 'Start confirmed by VPS',
+                        _StartResult.rejected => 'Start rejected',
+                      },
+                      [
+                        if (_requested.isNotEmpty)
+                          Text(_requested, style: theme.textTheme.titleMedium),
+                        if (result == _StartResult.rejected)
+                          Text(
+                            _startReason!,
+                            style: TextStyle(color: colors.error),
+                          ),
+                        if (result == _StartResult.checking)
+                          const Text(
+                            'Checking the assignment automatically. Start will not be sent again.',
+                          ),
+                      ],
                     ),
                   if (_error != null)
                     Padding(
@@ -2091,7 +2187,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           child: const Text('Restore VPS access'),
                         ),
                     ], icon: Icons.monitor_heart_outlined)
-                  else if (view != null) ...[
+                  // Until the pending handoff is observed, a different ID can
+                  // still be the old run replying during replacement.
+                  else if (view != null &&
+                      !(_checkingStart && assignmentReplaced)) ...[
                     if (configureFirst) configuration(view),
                     panel(statusTitle, [
                       if (currentRun != null && currentRun['stale'] != true)
@@ -2172,7 +2271,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                             'not confirmed the stop. Retry Stop on VPS.',
                           ),
                         ),
-                      if (_edited && !assignmentReplaced) ...[
+                      if (_edited &&
+                          !assignmentReplaced &&
+                          !_waitingForStart) ...[
                         Text(
                           'Changes not applied. The observation below uses the previous settings.',
                           style: TextStyle(color: colors.primary),

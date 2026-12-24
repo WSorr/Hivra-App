@@ -405,6 +405,14 @@ A replacement process supplies a new identifier.
 Its absence means the generation is unknown. The generation identifies the
 executor and confers no permission to dispatch. The host sets
 `execution.preparing_start` during owner-authorized Start preparation.
+The runtime sets `execution.continuing` only when the saved workspace was
+prepared by the same approved Start and the bound grant is still running.
+An unbound checkpoint, Stop or replacement cannot establish continuity.
+On resumption, `execution.reconcile` asks the package to refresh external
+observations before acting. `execution.invocation_id` correlates receipts
+within one action and its continuations only. None of these fields grants
+access to a credential or external effect.
+
 The owning VPS also supplies `execution.runner_assignment`, an opaque
 identifier for its handoff and permission revision. Packages can save it
 during Start and compare it after a process restart to determine whether

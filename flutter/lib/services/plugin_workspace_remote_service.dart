@@ -17,6 +17,13 @@ import 'wasm_plugin_registry_service.dart';
 
 enum VpsRunOperation { view, stop, revokeDevice }
 
+class VpsStartUnconfirmed extends StateError {
+  VpsStartUnconfirmed(Object cause)
+    : super(
+        cause is StateError ? cause.message : 'VPS confirmation unavailable',
+      );
+}
+
 class VpsStartRejected extends StateError {
   VpsStartRejected([
     super.message =

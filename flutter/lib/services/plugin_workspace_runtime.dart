@@ -54,6 +54,12 @@ class PluginWorkspaceRuntime {
             ),
           )
           .toString();
+  // The host stores this receipt with the opaque checkpoint. Only a completed
+  // owner Start may bind it. Neither a read nor an ordinary cycle can adopt it.
+  static const _startReceipt = '_hivra_start';
+  static String _assignment(Map<String, dynamic> grant) =>
+      sha256.convert(utf8.encode(_canonical(grant))).toString();
+
   final WasmPluginRegistryService registry;
   final PluginHostApiService pluginHostApi;
   final CapsuleFileStore _fileStore;
@@ -230,6 +236,7 @@ class PluginWorkspaceRuntime {
     Map<String, dynamic>? choiceAccess,
     bool choiceAccessApproved = false,
     bool preparingStart = false,
+    bool reconciling = false,
     Future<void> Function(Map<String, dynamic>, Map<String, dynamic>?)?
     saveStart,
     Map<String, dynamic>? preparingControl,
@@ -259,6 +266,18 @@ class PluginWorkspaceRuntime {
             : Map<String, dynamic>.from(jsonDecode(saved) as Map);
     final control = await _readExecution(record, owner, enforceHost: !readOnly);
     final invocationRevision = control?['revision'];
+    final invocationId = sha256.convert(_handoffNonce()).toString();
+    final receipt = state?.remove(_startReceipt);
+
+    String checkpoint(Map<String, dynamic> data) {
+      final binding =
+          preparingStart && control != null ? _assignment(control) : receipt;
+      return jsonEncode({
+        ...data,
+        if (binding is String) _startReceipt: binding,
+      });
+    }
+
     final effectiveSettings =
         choiceAccess != null
             ? const <String, dynamic>{}
@@ -296,6 +315,20 @@ class PluginWorkspaceRuntime {
           (current?['executor'] ?? 'local') == executionHost &&
           (executionHost != 'vps' ||
               current?['executor_id'] == executionIdentity);
+      final enabled =
+          ownsExecution &&
+          current?['version'] == 2 &&
+          workspaceExecutionEnabled(current!) &&
+          workspaceExecutionIsActive(current);
+      final running = enabled && current['scope']['action'] != null;
+      final continuing =
+          running &&
+          !preparingStart &&
+          preparingControl == null &&
+          saveStart == null &&
+          current['revision'] == invocationRevision &&
+          receipt is String &&
+          receipt == _assignment(current);
       final response = await pluginHostApi.executeWithRuntimeHook(
         PluginHostApiRequest(
           schemaVersion: pluginHostApiSchemaVersion,
@@ -328,21 +361,17 @@ class PluginWorkspaceRuntime {
                   preparingControl != null ||
                   saveStart != null)
                 'preparing_start': true,
-              'enabled':
-                  ownsExecution &&
-                  current?['version'] == 2 &&
-                  (current != null && workspaceExecutionEnabled(current)) &&
-                  workspaceExecutionIsActive(current),
+              'enabled': enabled,
+              if (choiceAccess == null) ...{
+                'invocation_id': invocationId,
+                'continuing': continuing,
+              },
+              if (continuing && reconciling) 'reconcile': true,
               'scope':
                   choiceAccess == null && current?['version'] == 2
                       ? current!['scope']
                       : null,
-              'running':
-                  ownsExecution &&
-                  current?['scope']?['action'] != null &&
-                  current?['version'] == 2 &&
-                  workspaceExecutionEnabled(current!) &&
-                  workspaceExecutionIsActive(current),
+              'running': running,
             },
             if (result != null) 'result': result,
           },
@@ -363,12 +392,13 @@ class PluginWorkspaceRuntime {
           output['state'] == null
               ? null
               : Map<String, dynamic>.from(output['state'] as Map);
+      state?.remove(_startReceipt);
       if (!readOnly && saveStart == null && persistent && state != null) {
         await _fileStore.writePluginState(
           directory,
           pluginId,
           'workspace.v1.json',
-          jsonEncode(state),
+          checkpoint(state!),
         );
       }
       currentView = Map<String, dynamic>.from(output['view'] as Map);
@@ -393,6 +423,7 @@ class PluginWorkspaceRuntime {
           current == null ||
           current['version'] != 2 ||
           current['revision'] != invocationRevision ||
+          (control != null && _assignment(current) != _assignment(control)) ||
           !workspaceExecutionEnabled(current) ||
           !workspaceExecutionIsActive(current) ||
           !PluginCapabilityDispatcher.allows(
@@ -847,7 +878,10 @@ class PluginWorkspaceRuntime {
           );
         }
         await _fileStore.restorePluginCheckpoint(directory, record.pluginId!, {
-          'workspace.v1.json': jsonEncode(workspace),
+          'workspace.v1.json': jsonEncode({
+            ...workspace,
+            _startReceipt: _assignment(control),
+          }),
           _executionFile: encoded,
         }, replaceSealed: true);
       }, authorityOnly: true),
@@ -950,6 +984,7 @@ class PluginWorkspaceRuntime {
   Future<Map<String, dynamic>> runScheduledWorkspaceCycle(
     WasmPluginRecord record, {
     int? expectedRevision,
+    bool reconciling = false,
   }) async {
     final owner = activeCapsuleRootHex()?.trim().toLowerCase();
     if (owner == null) throw StateError('An active Capsule is required');
@@ -971,6 +1006,7 @@ class PluginWorkspaceRuntime {
           record,
           control['scope']['action'] as String,
           Map<String, dynamic>.from(control['settings'] as Map),
+          reconciling: reconciling,
         );
         final latest = await _readExecution(record, owner);
         if (latest != null &&
@@ -1688,6 +1724,7 @@ class PluginWorkspaceRuntime {
     _scheduledHosts[key] = this;
     final interval = Duration(seconds: control['scope']['interval_seconds']);
     final fixedCadence = control['scope']['cadence'] == 'fixed';
+    var reconciling = !runImmediately;
     void arm({Duration? delay}) {
       _scheduledTimers[key] = Timer(delay ?? interval, () async {
         final tick = Stopwatch()..start();
@@ -1706,7 +1743,9 @@ class PluginWorkspaceRuntime {
           await runScheduledWorkspaceCycle(
             record,
             expectedRevision: control['revision'] as int,
+            reconciling: reconciling,
           );
+          reconciling = false;
         } catch (_) {
           if (!identical(_scheduledGenerations[key], generation)) return;
           // Do not render network URLs, credentials or arbitrary provider text.

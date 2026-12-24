@@ -1599,7 +1599,7 @@ void main() {
         expect(await snapshot(), before);
         calls.clear();
         reachable = true;
-        await expectLater(confirmStart(), throwsA(isA<SocketException>()));
+        await expectLater(confirmStart(), throwsA(isA<VpsStartUnconfirmed>()));
         expect(calls, ['status', 'setup-checked']);
         expect(await readState(connectionFile), before[2]);
         final firstHandoff = runnerGrant!['handoff_id'];
@@ -2382,6 +2382,19 @@ void main() {
       },
     };
     var starts = 0;
+    var polls = 0;
+    final replacement = {
+      ...pending,
+      'host_connection': {
+        ...pending['host_connection'] as Map,
+        'package_updated': false,
+      },
+      'execution': {
+        ...pending['execution'] as Map,
+        'revision': 8,
+        'last_result': 'Second assignment is active',
+      },
+    };
     await tester.pumpWidget(
       MaterialApp(
         home: PluginWorkspaceScreen(
@@ -2389,6 +2402,10 @@ void main() {
           runWorkspaceAction: (action, _) async {
             expect(action, 'open');
             return pending;
+          },
+          readWorkspaceStatus: () async {
+            polls++;
+            return polls < 3 ? pending : replacement;
           },
           configureExecution: ({
             required enabled,
@@ -2404,7 +2421,8 @@ void main() {
             expect(expectedRevision, 7);
             expect(approvedScope?['start_action'], 'start');
             expect(credentialBindings, isEmpty);
-            return presentation();
+            if (starts == 1) throw VpsStartRejected();
+            throw VpsStartUnconfirmed(const SocketException('Lost reply'));
           },
         ),
       ),
@@ -2422,7 +2440,13 @@ void main() {
     final start = find.text('Start Jack on VPS runner.invalid');
     expect(start, findsOneWidget);
     expect(starts, 0);
+    await tester.scrollUntilVisible(
+      start,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.ensureVisible(start);
+    await tester.pumpAndSettle();
     await tester.tap(start);
     await tester.pumpAndSettle();
     expect(find.text('Start on VPS runner.invalid'), findsOneWidget);
@@ -2434,6 +2458,32 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('plugin-confirm-permissions')));
     await tester.pumpAndSettle();
     expect(starts, 1);
+    expect(find.text('Start rejected'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(polls, 1);
+    expect(find.text('Start rejected'), findsOneWidget);
+    expect(find.text('Previous assignment finished a cycle'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      start,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(start);
+    await tester.pumpAndSettle();
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plugin-confirm-permissions')));
+    await tester.pumpAndSettle();
+    expect(find.text('Start not yet confirmed'), findsOneWidget);
+    for (final expected in [2, 3]) {
+      await tester.pump(const Duration(seconds: 16));
+      await tester.pumpAndSettle();
+      expect(polls, expected);
+      expect(starts, 2);
+    }
+    expect(find.text('Start confirmed by VPS'), findsOneWidget);
+    expect(find.text('Second assignment is active'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -3224,14 +3274,14 @@ void main() {
           serverFiles.actions.where((a) => a == 'begin_owner_workflow'),
           hasLength(1),
         );
-        expect(
-          await serverFiles.files.readPluginState(
-            directory,
-            f.registry.record.pluginId!,
-            'workspace.v1.json',
-          ),
-          retained,
+        final persisted = await serverFiles.files.readPluginState(
+          directory,
+          f.registry.record.pluginId!,
+          'workspace.v1.json',
         );
+        final payload = jsonDecode(persisted!) as Map;
+        expect(payload.remove('_hivra_start'), isA<String>());
+        expect(payload, jsonDecode(retained));
         final adopted = await nextRuntime.readWorkspaceExecution(
           serverFiles.registry.record,
         );
@@ -3240,6 +3290,7 @@ void main() {
         final prepared = serverFiles.executionSeen.lastWhere(
           (execution) => execution['preparing_start'] == true,
         );
+        expect(prepared['continuing'], isFalse);
         final assignment = prepared['runner_assignment'];
         expect(assignment, matches(RegExp(r'^[0-9a-f]{64}$')));
         await nextRuntime.runWorkspaceAction(
@@ -3248,6 +3299,25 @@ void main() {
           readOnly: true,
         );
         expect(serverFiles.executionSeen.last['runner_assignment'], assignment);
+        expect(serverFiles.executionSeen.last['continuing'], isTrue);
+        await serverFiles.files.writePluginState(
+          directory,
+          f.registry.record.pluginId!,
+          'workspace.v1.json',
+          retained,
+        );
+        await nextRuntime.runWorkspaceAction(
+          record: serverFiles.registry.record,
+          action: 'open',
+          readOnly: true,
+        );
+        expect(serverFiles.executionSeen.last['continuing'], isFalse);
+        await serverFiles.files.writePluginState(
+          directory,
+          f.registry.record.pluginId!,
+          'workspace.v1.json',
+          persisted,
+        );
         await nextRuntime.returnWorkspaceToLocal(serverFiles.registry.record);
         serverFiles.onInvoke = (action) async {
           if (action == 'begin_owner_workflow') {
@@ -3277,6 +3347,7 @@ void main() {
           (execution) => execution['preparing_start'] == true,
         );
         expect(rejected['runner_assignment'], isNot(assignment));
+        expect(rejected['continuing'], isFalse);
         await nextRuntime.adoptWorkspaceFromLocal(
           record: serverFiles.registry.record,
           checkpoint: failedCheckpoint,
@@ -4352,6 +4423,11 @@ esac
         expectedRevision: grant['revision'] as int,
       );
       expect(f.executionSeen.last['preparing_start'], isNull);
+      expect(f.executionSeen.last['continuing'], isTrue);
+      expect(
+        f.executionSeen.last['invocation_id'],
+        isNot(startExecution['invocation_id']),
+      );
       expect(
         f.executionSeen.last['runner_generation'],
         startExecution['runner_generation'],
@@ -4762,7 +4838,7 @@ esac
             expect(calls, isEmpty);
           } else {
             if (fault == 'lost reply') {
-              await expectLater(begin(), throwsA(isA<SocketException>()));
+              await expectLater(begin(), throwsA(isA<VpsStartUnconfirmed>()));
             }
             final view = await begin();
             expect(view['host_connection']['target'], 'vps');
