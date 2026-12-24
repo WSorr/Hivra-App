@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hivra_app/ffi/hivra_bindings.dart';
@@ -31,6 +33,7 @@ import 'package:hivra_app/services/wasm_plugin_runtime_service.dart';
 import 'package:hivra_app/services/wasm_plugin_source_catalog_service.dart';
 
 import '../bin/plugin_workspace_runner.dart';
+import 'fixtures/plugin_icon_fixture.dart';
 
 void main() {
   test('owner recovery removes only the initiating Hivra SSH key', () async {
@@ -760,10 +763,14 @@ void main() {
           expect(find.text('No plugin packages installed yet.'), findsNothing);
           expect(find.textContaining('PRIVATE_REGISTRY'), findsNothing);
           expect(ports.logs.join(), isNot(contains('PRIVATE_REGISTRY')));
-          for (final name in ['Add package', 'Install']) {
-            final button = find.widgetWithText(FilledButton, name);
-            expect(tester.widget<FilledButton>(button).onPressed, isNull);
-          }
+          final add = find.widgetWithText(FilledButton, 'Add package');
+          expect(tester.widget<FilledButton>(add).onPressed, isNull);
+          await tester.tap(find.text('Discover'));
+          await tester.pumpAndSettle();
+          final install = find.widgetWithText(FilledButton, 'Install');
+          expect(tester.widget<FilledButton>(install).onPressed, isNull);
+          await tester.tap(find.text('Installed'));
+          await tester.pumpAndSettle();
           final retry = find.widgetWithText(
             OutlinedButton,
             'Retry loading plugins',
@@ -778,10 +785,10 @@ void main() {
           f.registry.loadError = null;
           await tester.tap(retry);
           await tester.pumpAndSettle();
-          expect(find.text('1 installed'), findsOneWidget);
+          expect(find.bySemanticsLabel(RegExp(r'1 installed')), findsOneWidget);
           expect(find.text(f.registry.record.displayName), findsOneWidget);
           expect(retry, findsNothing);
-          final open = find.widgetWithText(FilledButton, 'Open');
+          final open = find.text(f.registry.record.displayName);
           await tester.ensureVisible(open);
           await tester.pumpAndSettle();
           await tester.tap(open);
@@ -793,6 +800,224 @@ void main() {
       );
     }
   }
+
+  testWidgets(
+    'installed launcher opens with a keyboard and refreshes its icon',
+    (tester) async {
+      final f = (await tester.runAsync(Fixture.create))!;
+      addTearDown(() => tester.runAsync(f.close));
+      final registry = WasmPluginRegistryService(
+        dataDirs: UserVisibleDataDirectoryService(
+          runtimeRootOverride: f.home.path,
+        ),
+      );
+      const pluginId = 'example.icon-launcher';
+      final firstPng = pluginIconFixture();
+      final nextPng = pluginIconFixture(red: 32);
+      final packages = <String, File>{};
+      Future<void> prepare(String version, Uint8List? png) async {
+        final file = File('${f.home.path}/launcher-$version.zip');
+        final manifest = utf8.encode(
+          jsonEncode({
+            'schema': 'hivra.plugin.manifest',
+            'version': 1,
+            'release_version': version,
+            'plugin_id': pluginId,
+            'display_name': 'Launcher demo',
+            if (png != null) 'icon_path': 'plugin/icon.png',
+            'contract': {'kind': pluginWorkspaceContractKind},
+            'runtime': {
+              'abi': 'hivra_host_abi_v2',
+              'entry_export': 'hivra_evaluate_v1',
+              'module_path': 'plugin/module.wasm',
+            },
+            'capabilities': ['workspace.render', 'workspace.continue'],
+          }),
+        );
+        final archive =
+            Archive()
+              ..addFile(
+                ArchiveFile('plugin/manifest.json', manifest.length, manifest),
+              )
+              ..addFile(
+                ArchiveFile('plugin/module.wasm', 8, [
+                  0,
+                  97,
+                  115,
+                  109,
+                  1,
+                  0,
+                  0,
+                  0,
+                ]),
+              );
+        if (png != null) {
+          archive.addFile(ArchiveFile('plugin/icon.png', png.length, png));
+        }
+        await file.writeAsBytes(ZipEncoder().encode(archive)!);
+        packages[version] = file;
+      }
+
+      await tester.runAsync(() async {
+        await prepare('1.0.0', null);
+        await prepare('1.1.0', firstPng);
+        await prepare('1.2.0', nextPng);
+        await registry.installPluginFromFile(packages['1.0.0']!);
+      });
+      final ports = UnusedWorkspacePorts();
+      ports.catalog = WasmPluginSourceCatalog(
+        sourceId: 'fixture',
+        sourceName: 'Fixture catalog',
+        fetchedAtIso: '2026-11-11T00:00:00Z',
+        entries: [
+          for (final version in ['1.1.0', '1.2.0'])
+            WasmPluginSourceCatalogEntry(
+              id: version,
+              pluginId: pluginId,
+              displayName: 'Launcher demo $version',
+              version: version,
+              downloadUrl: 'https://source.example/launcher-$version.zip',
+              packageKind: 'zip',
+              sha256Hex: null,
+            ),
+        ],
+      );
+      final opened = <String?>[];
+      final module = PluginRuntimeModule(
+        registry: registry,
+        sourceCatalog: ports,
+        pluginHostApi: f.runtime().pluginHostApi,
+        uiLog: ports,
+        fileStore: f.files,
+        secretVault: ports,
+        readActiveCapsuleRootHex: () => f.owner,
+      );
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: WasmPluginsScreen(
+              module: module,
+              onOpenWorkspacePressed:
+                  (record) => () => opened.add(record.pluginVersion),
+            ),
+          ),
+        );
+        await registry.loadPlugins();
+      });
+      await tester.pumpAndSettle();
+      final launcher = find.text('Launcher demo');
+      expect(launcher, findsOneWidget);
+      expect(find.byIcon(Icons.archive_rounded), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
+      expect(opened, isEmpty);
+
+      await tester.tap(find.byTooltip('Advanced tools'));
+      await tester.pumpAndSettle();
+      expect(find.text('Boundary Rules'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      for (
+        var i = 0;
+        i < 6 && !Focus.of(tester.element(launcher)).hasFocus;
+        i++
+      ) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      expect(Focus.of(tester.element(launcher)).hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(opened, ['1.0.0']);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('Technical details'), findsOneWidget);
+      await tester.tap(find.text('Technical details'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text(pluginId),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Manage Launcher demo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove plugin'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(launcher, findsOneWidget);
+
+      for (final (version, png) in [('1.1.0', firstPng), ('1.2.0', nextPng)]) {
+        expect(find.text('Installed'), findsOneWidget);
+        await tester.tap(find.text('Discover'));
+        await tester.pumpAndSettle();
+        final catalogEntry = find.text('Launcher demo $version');
+        await tester.ensureVisible(catalogEntry);
+        await tester.pumpAndSettle();
+        final card = find.byWidget(
+          tester
+              .element(catalogEntry)
+              .findAncestorWidgetOfExactType<Container>()!,
+        );
+        final install = find.descendant(
+          of: card,
+          matching: find.text('Install'),
+        );
+        final installed = Completer<WasmPluginRecord>();
+        ports.onInstallPackage = (entry) {
+          installed.complete(
+            registry.installPluginFromFile(packages[entry.version]!),
+          );
+          return installed.future;
+        };
+        await tester.ensureVisible(install);
+        await tester.runAsync(() async {
+          await tester.tap(install);
+          final record = await installed.future.timeout(
+            const Duration(seconds: 5),
+          );
+          expect(record.pluginVersion, version);
+        });
+        final icon = find.byType(Image);
+        for (var attempt = 0; attempt < 80; attempt++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (icon.evaluate().isNotEmpty &&
+              listEquals(
+                (tester.widget<Image>(icon).image as MemoryImage).bytes,
+                png,
+              )) {
+            break;
+          }
+        }
+        expect(icon, findsOneWidget);
+        expect(tester.getSize(icon), const Size(80, 80));
+        expect(
+          (tester.widget<Image>(icon).image as MemoryImage).bytes,
+          orderedEquals(png),
+        );
+        expect(find.byIcon(Icons.archive_rounded), findsNothing);
+        await tester.ensureVisible(launcher);
+        await tester.pumpAndSettle();
+        ScaffoldMessenger.of(tester.element(launcher)).removeCurrentSnackBar();
+        await tester.pumpAndSettle();
+      }
+      expect(opened, ['1.0.0']);
+      expect(f.actions, isEmpty);
+      expect(f.sends, 0);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   Future<void> upgradeBeforeStart(
     bool fromFile,
@@ -8045,6 +8270,8 @@ class UnusedWorkspacePorts
         UiEventLogService,
         WasmPluginSourceCatalogService {
   WasmPluginSourceCatalog? catalog;
+  Future<WasmPluginRecord> Function(WasmPluginSourceCatalogEntry)?
+  onInstallPackage;
   final logs = <String>[];
   @override
   Future<void> log(String source, String message) async {
@@ -8058,6 +8285,13 @@ class UnusedWorkspacePorts
         WasmPluginSourceCatalogService.fallbackCatalogUrl,
     String? localCatalogPathOverride,
   }) async => catalog ?? (throw StateError('Unexpected catalog read'));
+
+  @override
+  Future<WasmPluginRecord> installFromSourceEntry(
+    WasmPluginSourceCatalogEntry entry,
+  ) =>
+      onInstallPackage?.call(entry) ??
+      (throw StateError('Unexpected package installation'));
   Future<void> Function()? beforeResolve;
   Future<void> Function(String, Set<String>)? onDeletePlugin;
 
@@ -8121,6 +8355,9 @@ class Registry extends WasmPluginRegistryService {
     if (loadError != null) throw loadError!;
     return installed ? [record] : [];
   }
+
+  @override
+  Future<Uint8List?> loadInstalledIcon(WasmPluginRecord record) async => null;
 
   @override
   Future<PluginRuntimeBinding> resolveRuntimeBinding(String id) async =>

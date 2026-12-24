@@ -14,6 +14,8 @@ import 'package:hivra_app/services/plugin_workspace_runtime.dart';
 import 'package:hivra_app/services/user_visible_data_directory_service.dart';
 import 'package:hivra_app/services/wasm_plugin_registry_service.dart';
 
+import 'fixtures/plugin_icon_fixture.dart';
+
 class _TestUserVisibleDataDirectoryService
     extends UserVisibleDataDirectoryService {
   final Directory _root;
@@ -92,6 +94,40 @@ void main() {
   test('loadPlugins returns empty when registry is missing', () async {
     final records = await service.loadPlugins();
     expect(records, isEmpty);
+  });
+
+  test('icon follows the installed ZIP digest on replacement', () async {
+    final firstPng = pluginIconFixture();
+    final first = await service.installPluginFromFile(
+      await _createPluginPackage(tempDocsDir, version: '1.0.0', icon: firstPng),
+    );
+    final firstIcon = await service.loadInstalledIcon(first);
+    expect(firstIcon, orderedEquals(firstPng));
+    expect(await service.loadInstalledIcon(first), same(firstIcon));
+
+    final rejected = await _createPluginPackage(
+      tempDocsDir,
+      version: '1.0.1',
+      icon: pluginIconFixture(animated: true),
+    );
+    await expectLater(
+      service.installPluginFromFile(rejected),
+      throwsFormatException,
+    );
+    expect((await service.loadPlugins()).single.id, first.id);
+
+    final nextPng = pluginIconFixture(red: 32);
+    final next = await service.installPluginFromFile(
+      await _createPluginPackage(tempDocsDir, version: '1.1.0', icon: nextPng),
+    );
+    expect((await service.loadPlugins()).single.id, next.id);
+    expect(await service.loadInstalledIcon(next), orderedEquals(nextPng));
+    expect(await service.loadInstalledIcon(first), isNull);
+
+    final withoutIcon = await service.installPluginFromFile(
+      await _createPluginPackage(tempDocsDir, version: '1.2.0'),
+    );
+    expect(await service.loadInstalledIcon(withoutIcon), isNull);
   });
 
   test(
@@ -1231,6 +1267,7 @@ Future<File> _createPluginPackage(
   String pluginId = 'hivra.contract.transactional-demo.v1',
   String contractKind = 'transactional_demo',
   List<String> capabilities = const ['workspace.render'],
+  List<int>? icon,
 }) async {
   final file = _createPluginPackageSync(
     root,
@@ -1238,6 +1275,7 @@ Future<File> _createPluginPackage(
     pluginId: pluginId,
     contractKind: contractKind,
     capabilities: capabilities,
+    icon: icon,
   );
   await file.parent.create(recursive: true);
   return file;
@@ -1249,6 +1287,7 @@ File _createPluginPackageSync(
   String pluginId = 'hivra.contract.transactional-demo.v1',
   String contractKind = 'transactional_demo',
   List<String> capabilities = const ['workspace.render'],
+  List<int>? icon,
 }) {
   final file = File('${root.path}/transactional-demo-$version.zip');
   file.writeAsBytesSync(
@@ -1259,6 +1298,7 @@ File _createPluginPackageSync(
           'version': 1,
           'release_version': version,
           'plugin_id': pluginId,
+          if (icon != null) 'icon_path': 'plugin/icon.png',
           'contract': {'kind': contractKind},
           'runtime': {
             'abi': 'hivra_host_abi_v2',
@@ -1267,6 +1307,7 @@ File _createPluginPackageSync(
           'capabilities': capabilities,
         }),
         'plugin/module.wasm': _wasmBytes,
+        if (icon != null) 'plugin/icon.png': icon,
       },
     ),
     flush: true,
