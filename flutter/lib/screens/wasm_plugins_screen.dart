@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -24,7 +26,9 @@ class WasmPluginsScreen extends StatefulWidget {
   State<WasmPluginsScreen> createState() => _WasmPluginsScreenState();
 }
 
-class _WasmPluginsScreenState extends State<WasmPluginsScreen> {
+class _WasmPluginsScreenState extends State<WasmPluginsScreen>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabs;
   late final PluginRuntimeModule _module;
   List<WasmPluginRecord>? _installed;
   WasmPluginSourceCatalog? _sourceCatalogSnapshot;
@@ -70,9 +74,16 @@ class _WasmPluginsScreenState extends State<WasmPluginsScreen> {
   @override
   void initState() {
     super.initState();
+    _tabs = TabController(length: 2, vsync: this);
     _module = widget.module;
     _reload();
     _reloadSourceCatalog();
+  }
+
+  @override
+  void dispose() {
+    _tabs.dispose();
+    super.dispose();
   }
 
   Future<void> _reload() async {
@@ -169,6 +180,7 @@ class _WasmPluginsScreenState extends State<WasmPluginsScreen> {
       );
       await _reload();
       if (!mounted) return;
+      _tabs.animateTo(0);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Installed ${record.displayName}')),
       );
@@ -312,6 +324,7 @@ class _WasmPluginsScreenState extends State<WasmPluginsScreen> {
       );
       await _reload();
       if (!mounted) return;
+      _tabs.animateTo(0);
       final messenger = ScaffoldMessenger.of(context);
       messenger.hideCurrentSnackBar();
       messenger.showSnackBar(
@@ -360,272 +373,184 @@ class _WasmPluginsScreenState extends State<WasmPluginsScreen> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final content = LayoutBuilder(
-      builder: (context, constraints) {
-        final horizontalPadding =
-            constraints.maxWidth < 600
-                ? 12.0
-                : constraints.maxWidth < 1000
-                ? 20.0
-                : 28.0;
-
-        return ListView(
-          padding: EdgeInsets.fromLTRB(
-            horizontalPadding,
-            16,
-            horizontalPadding,
-            28,
-          ),
-          children: [
-            Align(
-              alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1360),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _PluginScreenOverview(
-                      installedCount: _installed?.length,
-                      catalogCount: _sourceCatalogSnapshot?.entries.length ?? 0,
-                      loading: _loading || _loadingSourceCatalog,
-                    ),
-                    const SizedBox(height: 16),
-                    _InstalledSection(
-                      loading: _loading,
-                      loadFailed: _registryUnavailable,
-                      onRetryLoad: _reload,
-                      installing: _installing,
-                      busy: _packageBusy,
-                      removingName: _removingPlugin?.displayName,
-                      removalError: _removalError,
-                      installed: _installed ?? const [],
-                      onInstallPressed: _installPlugin,
-                      onRemovePressed: _removePlugin,
-                      onOpenWorkspacePressed:
-                          (record) =>
-                              _packageBusy
-                                  ? null
-                                  : widget.onOpenWorkspacePressed(record),
-                    ),
-                    const SizedBox(height: 16),
-                    _SourceCatalogSection(
-                      loading: _loadingSourceCatalog,
-                      sourceName: _sourceCatalogSnapshot?.sourceName,
-                      sourceId: _sourceCatalogSnapshot?.sourceId,
-                      sourceError: _sourceCatalogError,
-                      entries:
-                          _sourceCatalogSnapshot?.entries ??
-                          const <WasmPluginSourceCatalogEntry>[],
-                      installed: _installed ?? const [],
-                      installingEntryIds: _installingSourceEntryIds,
-                      packageBusy: _packageBusy,
-                      onRefreshPressed: _reloadSourceCatalog,
-                      onInstallPressed: _installFromSource,
-                    ),
-                    const SizedBox(height: 16),
-                    _AdvancedPluginTools(
-                      children: [
-                        const _SectionTitle(
-                          title: 'Boundary Rules',
-                          subtitle:
-                              'The safety constraints applied to every plugin.',
-                        ),
-                        const SizedBox(height: 12),
-                        _PluginGrid(
-                          maxColumns: 3,
-                          children:
-                              _boundaryRules
-                                  .map((rule) => _RuleTile(rule: rule))
-                                  .toList(),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+  void _showAdvancedTools() {
+    showDialog<void>(
+      context: context,
+      builder:
+          (context) => AlertDialog(
+            title: const Text('Advanced tools'),
+            scrollable: true,
+            content: SizedBox(
+              width: 480,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 12,
+                children: [
+                  const _SectionTitle(
+                    title: 'Boundary Rules',
+                    subtitle: 'The safety constraints applied to every plugin.',
+                  ),
+                  for (final rule in _boundaryRules) _RuleTile(rule: rule),
+                ],
               ),
             ),
-          ],
-        );
-      },
-    );
-
-    if (widget.embedded) {
-      return content;
-    }
-
-    return Scaffold(
-      appBar: AppBar(title: const Text('WASM Plugins')),
-      body: content,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Close'),
+              ),
+            ],
+          ),
     );
   }
-}
-
-class _PluginScreenOverview extends StatelessWidget {
-  final int? installedCount;
-  final int catalogCount;
-  final bool loading;
-
-  const _PluginScreenOverview({
-    required this.installedCount,
-    required this.catalogCount,
-    required this.loading,
-  });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF151922),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFF292F3A)),
+    final theme = Theme.of(context);
+    final compact =
+        MediaQuery.sizeOf(context).width < 340 ||
+        MediaQuery.textScalerOf(context).scale(14) > 18;
+    final add = _installing ? 'Installing' : 'Add package';
+    final addIcon =
+        _installing
+            ? const SizedBox.square(
+              dimension: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+            : const Icon(Icons.add_rounded);
+    final install = _packageBusy ? null : _installPlugin;
+    final count = _installed?.length;
+    final header = AppBar(
+      automaticallyImplyLeading: !widget.embedded,
+      backgroundColor: Colors.transparent,
+      title: const Text(
+        'Plugins',
+        style: TextStyle(fontWeight: FontWeight.w700),
       ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final description = Row(
+      actions: [
+        if (compact)
+          IconButton(tooltip: add, onPressed: install, icon: addIcon)
+        else
+          FilledButton.tonalIcon(
+            onPressed: install,
+            icon: addIcon,
+            label: Text(add),
+          ),
+        IconButton(
+          tooltip: 'Advanced tools',
+          onPressed: _showAdvancedTools,
+          icon: const Icon(Icons.tune_rounded),
+        ),
+        const SizedBox(width: 4),
+      ],
+    );
+    final tabs = TabBar(
+      controller: _tabs,
+      isScrollable: true,
+      tabAlignment: TabAlignment.start,
+      indicatorSize: TabBarIndicatorSize.label,
+      labelStyle: theme.textTheme.titleSmall?.copyWith(
+        fontWeight: FontWeight.w600,
+      ),
+      tabs: [
+        Tab(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              const _PluginIconPlate(
-                icon: Icons.extension_rounded,
-                accent: Color(0xFFC5A8FF),
-                glow: Color(0xFF32254D),
-                size: 42,
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Extend your capsule',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
+              const Text('Installed'),
+              if (count != null) ...[
+                const SizedBox(width: 8),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primary.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 1,
+                    ),
+                    child: Text(
+                      '$count',
+                      semanticsLabel: '$count installed',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: theme.colorScheme.primary,
                       ),
                     ),
-                    const SizedBox(height: 3),
-                    Text(
-                      'Install packages, open plugin workspaces and inspect runtime status.',
-                      style: TextStyle(
-                        color: Colors.grey.shade400,
-                        height: 1.3,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ],
-          );
-          final metrics = Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _OverviewMetric(
-                icon: Icons.inventory_2_outlined,
-                label:
-                    loading
-                        ? 'Loading'
-                        : installedCount == null
-                        ? 'Unavailable'
-                        : '$installedCount installed',
-              ),
-              _OverviewMetric(
-                icon: Icons.cloud_download_outlined,
-                label: loading ? 'Catalog' : '$catalogCount available',
-              ),
-              const _OverviewMetric(
-                icon: Icons.shield_outlined,
-                label: 'Sandboxed',
-                accent: Color(0xFF72D98B),
-              ),
-            ],
-          );
-
-          if (constraints.maxWidth < 700) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [description, const SizedBox(height: 14), metrics],
-            );
-          }
-          return Row(
-            children: [
-              Expanded(child: description),
-              const SizedBox(width: 24),
-              metrics,
-            ],
-          );
-        },
-      ),
+          ),
+        ),
+        const Tab(text: 'Discover'),
+      ],
     );
-  }
-}
-
-class _OverviewMetric extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color? accent;
-
-  const _OverviewMetric({required this.icon, required this.label, this.accent});
-
-  @override
-  Widget build(BuildContext context) {
-    final color = accent ?? const Color(0xFFB8C0CD);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-      decoration: BoxDecoration(
-        color: const Color(0xFF10141B),
-        borderRadius: BorderRadius.circular(10),
+    Widget page(Widget child) => ListView(
+      padding: EdgeInsets.symmetric(
+        horizontal: MediaQuery.sizeOf(context).width < 600 ? 12 : 24,
+        vertical: 16,
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+      children: [
+        Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1360),
+            child: child,
+          ),
+        ),
+      ],
+    );
+    return Scaffold(
+      backgroundColor: const Color(0xFF101218),
+      appBar: header,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(icon, size: 15, color: color),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
+          tabs,
+          Expanded(
+            child: TabBarView(
+              controller: _tabs,
+              children: [
+                page(
+                  _InstalledSection(
+                    loading: _loading,
+                    loadFailed: _registryUnavailable,
+                    onRetryLoad: _reload,
+                    busy: _packageBusy,
+                    removingName: _removingPlugin?.displayName,
+                    removalError: _removalError,
+                    installed: _installed ?? const [],
+                    loadIcon: _module.registry.loadInstalledIcon,
+                    onRemovePressed: _removePlugin,
+                    onOpenWorkspacePressed:
+                        (record) =>
+                            _packageBusy
+                                ? null
+                                : widget.onOpenWorkspacePressed(record),
+                  ),
+                ),
+                page(
+                  _SourceCatalogSection(
+                    loading: _loadingSourceCatalog,
+                    sourceName: _sourceCatalogSnapshot?.sourceName,
+                    sourceId: _sourceCatalogSnapshot?.sourceId,
+                    sourceError: _sourceCatalogError,
+                    entries:
+                        _sourceCatalogSnapshot?.entries ??
+                        const <WasmPluginSourceCatalogEntry>[],
+                    installed: _installed ?? const [],
+                    installingEntryIds: _installingSourceEntryIds,
+                    packageBusy: _packageBusy,
+                    onRefreshPressed: _reloadSourceCatalog,
+                    onInstallPressed: _installFromSource,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _AdvancedPluginTools extends StatelessWidget {
-  final List<Widget> children;
-
-  const _AdvancedPluginTools({required this.children});
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: const Color(0xFF12161D),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: const BorderSide(color: Color(0xFF292F38)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Theme(
-        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-        child: ExpansionTile(
-          tilePadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
-          childrenPadding: const EdgeInsets.fromLTRB(18, 2, 18, 18),
-          leading: const Icon(Icons.tune_rounded, color: Color(0xFF9FA8B6)),
-          title: const Text(
-            'Advanced tools',
-            style: TextStyle(fontWeight: FontWeight.w800),
-          ),
-          subtitle: const Text(
-            'Host diagnostics and plugin boundary details',
-            style: TextStyle(color: Color(0xFF8E98A7)),
-          ),
-          children: children,
-        ),
       ),
     );
   }
@@ -635,12 +560,11 @@ class _InstalledSection extends StatelessWidget {
   final bool loading;
   final bool loadFailed;
   final Future<void> Function() onRetryLoad;
-  final bool installing;
   final bool busy;
   final String? removingName;
   final String? removalError;
   final List<WasmPluginRecord> installed;
-  final Future<void> Function() onInstallPressed;
+  final Future<Uint8List?> Function(WasmPluginRecord) loadIcon;
   final Future<void> Function(WasmPluginRecord record) onRemovePressed;
   final VoidCallback? Function(WasmPluginRecord record) onOpenWorkspacePressed;
 
@@ -648,123 +572,65 @@ class _InstalledSection extends StatelessWidget {
     required this.loading,
     required this.loadFailed,
     required this.onRetryLoad,
-    required this.installing,
     required this.busy,
     required this.removingName,
     required this.removalError,
     required this.installed,
-    required this.onInstallPressed,
+    required this.loadIcon,
     required this.onRemovePressed,
     required this.onOpenWorkspacePressed,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: const Color(0xFF12161D),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFF292F38)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final title = const Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Installed plugins',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                  ),
-                  SizedBox(height: 4),
-                  Text(
-                    'Packages available to this device.',
-                    style: TextStyle(color: Color(0xFF9CA7B5), height: 1.35),
-                  ),
-                ],
-              );
-              final action = FilledButton.icon(
-                onPressed: busy ? null : onInstallPressed,
-                icon:
-                    installing
-                        ? const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                        : const Icon(Icons.add_rounded),
-                label: Text(installing ? 'Installing' : 'Add package'),
-              );
-
-              if (constraints.maxWidth < 560) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    title,
-                    const SizedBox(height: 14),
-                    Align(alignment: Alignment.centerLeft, child: action),
-                  ],
-                );
-              }
-              return Row(
-                children: [
-                  Expanded(child: title),
-                  const SizedBox(width: 16),
-                  action,
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 16),
-          if (removingName != null) ...[
-            const LinearProgressIndicator(),
-            Text('Removing $removingName. Waiting for secure cleanup…'),
-            const SizedBox(height: 12),
-          ],
-          if (removalError != null) ...[
-            Text(
-              removalError!,
-              style: const TextStyle(color: Color(0xFFFFA4A4)),
-            ),
-            const SizedBox(height: 12),
-          ],
-          if (loading)
-            const Center(child: CircularProgressIndicator())
-          else if (loadFailed) ...[
-            const Text(
-              'Installed plugins could not be read. Retry loading the list.',
-              style: TextStyle(color: Color(0xFFFFA4A4)),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: onRetryLoad,
-              icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Retry loading plugins'),
-            ),
-          ] else if (installed.isEmpty)
-            const _EmptyInstalledState()
-          else
-            _PluginGrid(
-              maxColumns: 3,
-              children:
-                  installed
-                      .map(
-                        (record) => _InstalledPluginTile(
-                          record: record,
-                          onRemovePressed:
-                              busy ? null : () => onRemovePressed(record),
-                          onOpenWorkspacePressed: onOpenWorkspacePressed(
-                            record,
-                          ),
-                        ),
-                      )
-                      .toList(),
-            ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (removingName != null) ...[
+          const LinearProgressIndicator(),
+          Text('Removing $removingName. Waiting for secure cleanup…'),
+          const SizedBox(height: 12),
         ],
-      ),
+        if (removalError != null) ...[
+          Text(removalError!, style: const TextStyle(color: Color(0xFFFFA4A4))),
+          const SizedBox(height: 12),
+        ],
+        if (loading)
+          const Center(child: CircularProgressIndicator())
+        else if (loadFailed) ...[
+          const Text(
+            'Installed plugins could not be read. Retry loading the list.',
+            style: TextStyle(color: Color(0xFFFFA4A4)),
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            onPressed: onRetryLoad,
+            icon: const Icon(Icons.refresh_rounded),
+            label: const Text('Retry loading plugins'),
+          ),
+        ] else if (installed.isEmpty)
+          const _EmptyInstalledState()
+        else
+          _PluginGrid(
+            minTileWidth: math.max(
+              MediaQuery.sizeOf(context).width < 600 ? 104.0 : 140.0,
+              7.4 * MediaQuery.textScalerOf(context).scale(14),
+            ),
+            children:
+                installed
+                    .map(
+                      (record) => _InstalledPluginTile(
+                        key: ValueKey(record.id),
+                        record: record,
+                        loadIcon: loadIcon,
+                        onRemovePressed:
+                            busy ? null : () => onRemovePressed(record),
+                        onOpenWorkspacePressed: onOpenWorkspacePressed(record),
+                      ),
+                    )
+                    .toList(),
+          ),
+      ],
     );
   }
 }
@@ -1028,10 +894,7 @@ class _CatalogEntryTile extends StatelessWidget {
             spacing: 12,
             runSpacing: 8,
             children: [
-              _OverviewMetric(
-                icon: Icons.sell_outlined,
-                label: 'v${entry.version}',
-              ),
+              _InfoChip(icon: Icons.sell_outlined, label: 'v${entry.version}'),
               FilledButton.tonalIcon(
                 onPressed: busy || installed ? null : onInstallPressed,
                 icon:
@@ -1060,31 +923,35 @@ class _CatalogEntryTile extends StatelessWidget {
   }
 }
 
+enum _PluginManagementAction { technicalDetails, remove }
+
 class _InstalledPluginTile extends StatelessWidget {
   final WasmPluginRecord record;
+  final Future<Uint8List?> Function(WasmPluginRecord) loadIcon;
   final Future<void> Function()? onRemovePressed;
   final VoidCallback? onOpenWorkspacePressed;
 
   const _InstalledPluginTile({
+    super.key,
     required this.record,
+    required this.loadIcon,
     required this.onRemovePressed,
     required this.onOpenWorkspacePressed,
   });
 
+  String get _displayName =>
+      record.displayName.isEmpty ? record.originalFileName : record.displayName;
+
+  bool get _isZip => record.packageKind.trim().toLowerCase() == 'zip';
+  String get _abi => record.runtimeAbi?.trim() ?? '';
+  String get _entryExport => record.runtimeEntryExport?.trim() ?? '';
+  bool get _abiMatches => _abi == WasmPluginRuntimeService.requiredRuntimeAbi;
+  bool get _entryMatches =>
+      _entryExport == WasmPluginRuntimeService.requiredEntryExport;
+
   @override
   Widget build(BuildContext context) {
-    final displayName =
-        record.displayName.isEmpty
-            ? record.originalFileName
-            : record.displayName;
-    final accent = _accentForName(displayName);
-    final isZipPackage = record.packageKind.trim().toLowerCase() == 'zip';
-    final runtimeAbi = record.runtimeAbi?.trim() ?? '';
-    final runtimeEntryExport = record.runtimeEntryExport?.trim() ?? '';
-    final abiMatches =
-        runtimeAbi == WasmPluginRuntimeService.requiredRuntimeAbi;
-    final entryMatches =
-        runtimeEntryExport == WasmPluginRuntimeService.requiredEntryExport;
+    final theme = Theme.of(context);
     final capabilitiesMatch = pluginCapabilitiesSatisfyContract(
       pluginId: record.pluginId,
       contractKind: record.contractKind,
@@ -1092,205 +959,219 @@ class _InstalledPluginTile extends StatelessWidget {
     );
     final builtInChat =
         canonicalPluginId(record.pluginId) == capsuleChatPluginId;
-    final ready =
-        !builtInChat &&
-        !record.removalPending &&
-        (!isZipPackage || (abiMatches && entryMatches && capabilitiesMatch));
+    final attention = switch (record) {
+      _ when record.removalPending => 'Removal pending',
+      _ when builtInChat => 'Chat is built in',
+      _ when _isZip && !capabilitiesMatch =>
+        'Update plugin. Saved data is retained.',
+      _ when _isZip && (!_abiMatches || !_entryMatches) => 'Needs attention',
+      _ => null,
+    };
+    final open = attention == null ? onOpenWorkspacePressed : null;
+    final fallback = Icon(
+      _iconForFileName(record.originalFileName),
+      size: 50,
+      color: _accentForName(_displayName),
+    );
 
-    return Material(
-      color: const Color(0xFF171B23),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: const BorderSide(color: Color(0xFF2B323D)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 8, 12),
-            child: Row(
+    return Column(
+      children: [
+        Stack(
+          children: [
+            SizedBox(
+              width: double.infinity,
+              child: Tooltip(
+                message: open == null ? _displayName : 'Open $_displayName',
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: open,
+                    borderRadius: BorderRadius.circular(14),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(2, 36, 2, 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _InstalledPluginIcon(
+                            record: record,
+                            loadIcon: loadIcon,
+                            fallback: fallback,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _displayName,
+                            textAlign: TextAlign.center,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelLarge,
+                          ),
+                          if (record.pluginVersion
+                                  ?.split('+')
+                                  .first
+                                  .contains('-') ==
+                              true)
+                            const Text(
+                              'Test',
+                              style: TextStyle(
+                                color: Color(0xFFF3BB71),
+                                fontSize: 12,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 0,
+              right: 0,
+              child: PopupMenuButton<_PluginManagementAction>(
+                icon: const Icon(Icons.more_horiz),
+                tooltip: 'Manage $_displayName',
+                onSelected: (action) {
+                  switch (action) {
+                    case _PluginManagementAction.technicalDetails:
+                      _showTechnicalDetails(context);
+                    case _PluginManagementAction.remove:
+                      onRemovePressed?.call();
+                  }
+                },
+                itemBuilder:
+                    (context) => [
+                      PopupMenuItem(
+                        enabled: false,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _displayName,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                            if (record.pluginVersion?.trim().isNotEmpty == true)
+                              Text(
+                                record.pluginVersion!,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      const PopupMenuItem(
+                        value: _PluginManagementAction.technicalDetails,
+                        child: Text('Technical details'),
+                      ),
+                      PopupMenuItem(
+                        value: _PluginManagementAction.remove,
+                        enabled: onRemovePressed != null,
+                        child: Text(
+                          record.removalPending
+                              ? 'Retry removal'
+                              : 'Remove plugin',
+                        ),
+                      ),
+                    ],
+              ),
+            ),
+          ],
+        ),
+        if (attention != null)
+          Text(
+            attention,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Color(0xFFFFA06B)),
+          ),
+        if (record.removalPending)
+          TextButton(
+            onPressed: onRemovePressed,
+            child: const Text('Retry removal'),
+          ),
+      ],
+    );
+  }
+
+  Future<void> _showTechnicalDetails(BuildContext context) {
+    return showDialog<void>(
+      context: context,
+      builder:
+          (context) => AlertDialog(
+            title: const Text('Technical details'),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _PluginIconPlate(
-                  icon: _iconForFileName(record.originalFileName),
-                  accent: accent,
-                  glow: accent.withAlpha(30),
-                  size: 38,
+                Text(
+                  _displayName,
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        displayName,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w800,
-                          fontSize: 15,
-                          height: 1.2,
-                        ),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        record.pluginId?.trim().isNotEmpty == true
-                            ? record.pluginId!
-                            : record.originalFileName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Color(0xFF8E98A7),
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (!record.removalPending)
-                  IconButton(
-                    onPressed: onRemovePressed,
-                    icon: Icon(
-                      Icons.delete_outline_rounded,
-                      size: 20,
-                      semanticLabel: 'Remove $displayName',
-                    ),
-                    tooltip: 'Remove plugin',
-                  ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                _StatusPill(
-                  label:
-                      record.removalPending
-                          ? 'Removal pending'
-                          : builtInChat
-                          ? 'Chat is built in'
-                          : ready
-                          ? 'Ready'
-                          : !capabilitiesMatch
-                          ? 'Update plugin'
-                          : 'Needs attention',
-                  accent:
-                      ready ? const Color(0xFF75D98A) : const Color(0xFFFFA06B),
-                ),
+                const SizedBox(height: 4),
                 if (record.pluginVersion?.trim().isNotEmpty == true)
-                  _OverviewMetric(
-                    icon: Icons.sell_outlined,
-                    label: 'v${record.pluginVersion}',
-                  ),
-                if (record.removalPending) ...[
-                  FilledButton.tonalIcon(
-                    onPressed: onRemovePressed,
-                    icon: const Icon(Icons.refresh_rounded, size: 17),
-                    label: const Text('Retry removal'),
-                  ),
-                ] else if (onOpenWorkspacePressed != null) ...[
-                  FilledButton.tonalIcon(
-                    onPressed: ready ? onOpenWorkspacePressed : null,
-                    icon: const Icon(Icons.open_in_new_rounded, size: 17),
-                    label: const Text('Open'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (!record.removalPending && !capabilitiesMatch)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
-              child: Text(
-                'This package needs a compatible update for this Capsule. Saved data is retained.',
-                style: TextStyle(color: Color(0xFFFFA06B)),
-              ),
-            ),
-          Theme(
-            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-            child: ExpansionTile(
-              dense: true,
-              visualDensity: VisualDensity.compact,
-              tilePadding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 0,
-              ),
-              childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-              title: const Text(
-                'Technical details',
-                style: TextStyle(
-                  color: Color(0xFFAAB3C0),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              children: [
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
+                  Text('v${record.pluginVersion}'),
+                SelectableText(record.pluginId ?? record.originalFileName),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _InfoChip(
+                      icon: Icons.inventory_2_outlined,
+                      label:
+                          '${record.packageKind.toUpperCase()} · ${_formatBytes(record.sizeBytes)}',
+                    ),
+                    _InfoChip(
+                      icon: Icons.schedule_rounded,
+                      label: _formatInstalledAt(record.installedAtIso),
+                    ),
+                    if (record.contractKind?.trim().isNotEmpty == true)
                       _InfoChip(
-                        icon: Icons.inventory_2_outlined,
+                        icon: Icons.gavel_outlined,
+                        label: record.contractKind!,
+                      ),
+                    if (_isZip)
+                      _InfoChip(
+                        icon:
+                            _abiMatches
+                                ? Icons.check_circle_outline_rounded
+                                : Icons.error_outline_rounded,
+                        label: _abi.isEmpty ? 'ABI missing' : _abi,
+                        accent:
+                            _abiMatches
+                                ? const Color(0xFF75D98A)
+                                : const Color(0xFFFF8A7A),
+                      ),
+                    if (_isZip)
+                      _InfoChip(
+                        icon:
+                            _entryMatches
+                                ? Icons.check_circle_outline_rounded
+                                : Icons.error_outline_rounded,
                         label:
-                            '${record.packageKind.toUpperCase()} · ${_formatBytes(record.sizeBytes)}',
+                            _entryExport.isEmpty
+                                ? 'Entry missing'
+                                : _entryExport,
+                        accent:
+                            _entryMatches
+                                ? const Color(0xFF75D98A)
+                                : const Color(0xFFFF8A7A),
                       ),
+                    if (record.capabilities.isNotEmpty)
                       _InfoChip(
-                        icon: Icons.schedule_rounded,
-                        label: _formatInstalledAt(record.installedAtIso),
+                        icon: Icons.verified_user_outlined,
+                        label: '${record.capabilities.length} capabilities',
                       ),
-                      if (record.contractKind?.trim().isNotEmpty == true)
-                        _InfoChip(
-                          icon: Icons.gavel_outlined,
-                          label: record.contractKind!,
-                        ),
-                      if (isZipPackage)
-                        _InfoChip(
-                          icon:
-                              abiMatches
-                                  ? Icons.check_circle_outline_rounded
-                                  : Icons.error_outline_rounded,
-                          label:
-                              runtimeAbi.isEmpty ? 'ABI missing' : runtimeAbi,
-                          accent:
-                              abiMatches
-                                  ? const Color(0xFF75D98A)
-                                  : const Color(0xFFFF8A7A),
-                        ),
-                      if (isZipPackage)
-                        _InfoChip(
-                          icon:
-                              entryMatches
-                                  ? Icons.check_circle_outline_rounded
-                                  : Icons.error_outline_rounded,
-                          label:
-                              runtimeEntryExport.isEmpty
-                                  ? 'Entry missing'
-                                  : runtimeEntryExport,
-                          accent:
-                              entryMatches
-                                  ? const Color(0xFF75D98A)
-                                  : const Color(0xFFFF8A7A),
-                        ),
-                      if (record.capabilities.isNotEmpty)
-                        _InfoChip(
-                          icon: Icons.verified_user_outlined,
-                          label: '${record.capabilities.length} capabilities',
-                        ),
-                    ],
-                  ),
+                  ],
                 ),
               ],
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Close'),
+              ),
+            ],
           ),
-        ],
-      ),
     );
   }
 
@@ -1359,6 +1240,46 @@ class _InstalledPluginTile extends StatelessWidget {
   }
 }
 
+class _InstalledPluginIcon extends StatefulWidget {
+  final WasmPluginRecord record;
+  final Future<Uint8List?> Function(WasmPluginRecord) loadIcon;
+  final Widget fallback;
+
+  const _InstalledPluginIcon({
+    required this.record,
+    required this.loadIcon,
+    required this.fallback,
+  });
+
+  @override
+  State<_InstalledPluginIcon> createState() => _InstalledPluginIconState();
+}
+
+class _InstalledPluginIconState extends State<_InstalledPluginIcon> {
+  late final Future<Uint8List?> _icon = widget.loadIcon(widget.record);
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox.square(
+      dimension: 80,
+      child: FutureBuilder<Uint8List?>(
+        future: _icon,
+        builder: (context, snapshot) {
+          final bytes = snapshot.data;
+          if (bytes == null) return Center(child: widget.fallback);
+          return Image.memory(
+            bytes,
+            fit: BoxFit.contain,
+            excludeFromSemantics: true,
+            errorBuilder:
+                (context, error, stackTrace) => Center(child: widget.fallback),
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _SectionTitle extends StatelessWidget {
   final String title;
   final String subtitle;
@@ -1387,16 +1308,24 @@ class _SectionTitle extends StatelessWidget {
 class _PluginGrid extends StatelessWidget {
   final List<Widget> children;
   final int? maxColumns;
+  final double? minTileWidth;
 
-  const _PluginGrid({required this.children, this.maxColumns});
+  const _PluginGrid({
+    required this.children,
+    this.maxColumns,
+    this.minTileWidth,
+  });
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
+        const gap = 12.0;
         var columns =
-            width >= 1120
+            minTileWidth != null
+                ? math.max(1, ((width + gap) / (minTileWidth! + gap)).floor())
+                : width >= 1120
                 ? 4
                 : width >= 780
                 ? 3
@@ -1407,7 +1336,6 @@ class _PluginGrid extends StatelessWidget {
           columns = maxColumns!;
         }
 
-        const gap = 12.0;
         final itemWidth =
             columns == 1 ? width : (width - (gap * (columns - 1))) / columns;
 
@@ -1438,25 +1366,11 @@ class _RuleTile extends StatelessWidget {
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: const Color(0xFF2A3440)),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _PluginIconPlate(
-            icon: rule.icon,
-            accent: rule.accent,
-            glow: rule.accent.withAlpha(22),
-          ),
-          const SizedBox(height: 28),
-          Text(
-            rule.title,
-            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            rule.description,
-            style: const TextStyle(color: Color(0xFF9EABBA), height: 1.35),
-          ),
-        ],
+      child: ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: Icon(rule.icon, color: rule.accent),
+        title: Text(rule.title),
+        subtitle: Text(rule.description),
       ),
     );
   }
@@ -1490,28 +1404,6 @@ class _PluginIconPlate extends StatelessWidget {
         border: Border.all(color: accent.withAlpha(70)),
       ),
       child: Icon(icon, color: accent, size: size * 0.52),
-    );
-  }
-}
-
-class _StatusPill extends StatelessWidget {
-  final String label;
-  final Color accent;
-
-  const _StatusPill({required this.label, required this.accent});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: accent.withAlpha(28),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(color: accent, fontWeight: FontWeight.w800),
-      ),
     );
   }
 }

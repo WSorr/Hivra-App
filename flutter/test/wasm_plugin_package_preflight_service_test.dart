@@ -1,10 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:hivra_app/services/wasm_plugin_package_preflight_service.dart';
+
+import 'fixtures/plugin_icon_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -109,10 +112,72 @@ void main() {
     expect(preflight.runtimeAbi, 'hivra_host_abi_v2');
     expect(preflight.runtimeEntryExport, 'hivra_evaluate_v1');
     expect(preflight.runtimeModulePath, 'plugin/module.wasm');
+    expect(preflight.iconPng, isNull);
     expect(preflight.capabilities, [
       'consensus_guard.read',
       'workspace.render',
     ]);
+  });
+
+  group('package icons', () {
+    Future<File> package({
+      String path = 'plugin/icon.png',
+      List<int>? png,
+    }) async {
+      return File('${tempDir.path}/icon.zip').writeAsBytes(
+        _zipBytes(
+          files: {
+            'plugin/manifest.json': jsonEncode({
+              'schema': 'hivra.plugin.manifest',
+              'version': 1,
+              'plugin_id': 'example.icon',
+              'icon_path': path,
+              'contract': {'kind': 'plugin_workspace_v1'},
+              'runtime': {
+                'abi': 'hivra_host_abi_v2',
+                'entry_export': 'hivra_evaluate_v1',
+                'module_path': 'plugin/module.wasm',
+              },
+              'capabilities': ['workspace.render'],
+            }),
+            'plugin/module.wasm': [0, 97, 115, 109, 1, 0, 0, 0],
+            if (png != null) 'plugin/icon.png': png,
+          },
+        ),
+      );
+    }
+
+    test('keeps the original validated PNG bytes', () async {
+      final png = pluginIconFixture();
+      final inspected = await service.inspect(await package(png: png));
+      expect(inspected.iconPng, orderedEquals(png));
+    });
+
+    test('rejects missing and external icons', () async {
+      await expectLater(
+        service.inspect(await package(path: 'https://example.test/icon.png')),
+        throwsFormatException,
+      );
+      await expectLater(
+        service.inspect(await package()),
+        throwsFormatException,
+      );
+    });
+
+    test('rejects an oversized, animated, or corrupt icon', () async {
+      final corrupt = pluginIconFixture()..[32] ^= 1;
+      for (final png in [
+        Uint8List(512 * 1024 + 1),
+        pluginIconFixture(width: 513),
+        pluginIconFixture(animated: true),
+        corrupt,
+      ]) {
+        await expectLater(
+          service.inspect(await package(png: png)),
+          throwsFormatException,
+        );
+      }
+    });
   });
 
   test('rejects zip package when runtime module_path is missing', () async {

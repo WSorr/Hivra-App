@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
@@ -15,6 +16,8 @@ class WasmPluginRegistryService {
   static const String _registryFileName = 'registry.json';
   static Future<void> _mutationTail = Future<void>.value();
   static final Map<String, Future<void>> _removals = {};
+  static final _packageIcons = <String, Uint8List?>{};
+  static const _maxCachedPackages = 16;
   final UserVisibleDataDirectoryService _dataDirs;
   final WasmPluginPackagePreflightService _preflight;
   final AtomicFileWriteService _atomicWrites;
@@ -31,6 +34,30 @@ class WasmPluginRegistryService {
 
   Future<Directory> pluginsDirectory({bool create = false}) async {
     return _dataDirs.pluginsDirectory(create: create);
+  }
+
+  Future<Uint8List?> loadInstalledIcon(WasmPluginRecord record) async {
+    if (record.packageKind != 'zip' || record.removalPending) return null;
+    final file = _storedFile(await pluginsDirectory(), record);
+    if (!await _isRegularFile(file)) return null;
+    if (await file.length() >
+        WasmPluginPackagePreflightService.maxPackageBytes) {
+      throw const FormatException('Plugin package exceeds the size limit');
+    }
+
+    final bytes = await file.readAsBytes();
+    final digest = sha256.convert(bytes).toString();
+    if (_packageIcons.containsKey(digest)) {
+      final cached = _packageIcons.remove(digest);
+      _packageIcons[digest] = cached;
+      return cached;
+    }
+    final icon = _preflight.inspectZipBytes(bytes).iconPng;
+    if (_packageIcons.length == _maxCachedPackages) {
+      _packageIcons.remove(_packageIcons.keys.first);
+    }
+    _packageIcons[digest] = icon;
+    return icon;
   }
 
   Future<PluginRuntimeBinding> resolveRuntimeBinding(String pluginId) async {

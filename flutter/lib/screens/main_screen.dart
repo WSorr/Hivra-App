@@ -813,14 +813,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    if (_bootstrapping) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-
-    return Scaffold(
-      appBar: AppBar(
+  AppBar _capsuleAppBar() => AppBar(
         automaticallyImplyLeading: false,
         title: Text(_titles[_selectedIndex]),
         bottom: PreferredSize(
@@ -913,7 +906,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                                       await Clipboard.setData(
                                         ClipboardData(text: _publicKeyText),
                                       );
-                                      if (!context.mounted) return;
+                                      if (!mounted) return;
                                       ScaffoldMessenger.of(
                                         context,
                                       ).showSnackBar(
@@ -1001,8 +994,18 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
             ),
           ),
         ),
-      ),
-      body: _buildCurrentScreen(),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    if (_bootstrapping) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+
+    final screen = _buildCurrentScreen();
+    return Scaffold(
+      appBar: screen is WasmPluginsScreen ? null : _capsuleAppBar(),
+      body: screen,
       bottomNavigationBar: BottomNavigationBar(
         type: BottomNavigationBarType.fixed,
         currentIndex: _selectedIndex,
