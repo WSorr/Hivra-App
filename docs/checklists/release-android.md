@@ -3,10 +3,11 @@
 Use this checklist before publishing Android builds to testers or end users.
 
 Publishing is blocked until this checklist is reflected in
-`docs/checklists/release-manual-signoff-log.md` and validated with:
+[the signoff log](release-manual-signoff-log.md). Validate the row with
+`tag` set to the build tag and `channel` set to `test` or `public`:
 
 ```bash
-tools/release/check_manual_release_signoff.sh --build-tag <version-tag> --platform Android --channel <test|public>
+tools/release/check_manual_release_signoff.sh --build-tag "$tag" --platform Android --channel "$channel"
 ```
 
 ## Validation Environment
@@ -61,7 +62,7 @@ Emulator execution does not waive any behavior or test/public channel gate.
 ## Publish
 
 - [ ] Manual Android signoff row was recorded in `docs/checklists/release-manual-signoff-log.md`.
-- [ ] Manual Android signoff was validated with `tools/release/check_manual_release_signoff.sh --build-tag <version-tag> --platform Android --channel <test|public>`.
+- [ ] The command above confirmed the Android signoff for this build and channel.
 - [ ] GitHub publication used `tools/release/publish_github_release.sh` after both macOS and Android signoff rows existed.
 - [ ] Release asset name clearly indicates version and target.
 - [ ] Checksums were generated for published APK assets.
