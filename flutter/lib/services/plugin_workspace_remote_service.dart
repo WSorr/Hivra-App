@@ -197,14 +197,7 @@ class PluginWorkspaceRemoteService {
       await saveConnection({...previous, 'selected': true});
       return;
     }
-    final archive =
-        (await rootBundle.load(
-          '$_runnerAssets/$_archive',
-        )).buffer.asUint8List();
-    final sums = await rootBundle.loadString('$_runnerAssets/SHA256SUMS.txt');
-    final distribution = verifyDistribution(archive, sums);
-    final assets =
-        (await AssetManifest.loadFromAssetBundle(rootBundle)).listAssets();
+    final (archive, distribution, assets) = await _runtimeBundle();
     if (password.isEmpty) {
       if (previous == null || !stillOwned()) {
         throw StateError('Connect the VPS for this workspace first');
@@ -440,6 +433,7 @@ class PluginWorkspaceRemoteService {
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic>? checkpoint,
     Map<String, dynamic>? expectedAssignment,
+    String? ownerPassword,
     required Future<void> Function() authorize,
     required Future<void> Function() onUnapplied,
   }) async {
@@ -459,15 +453,34 @@ class PluginWorkspaceRemoteService {
         input['checkpoint'] = checkpoint;
         input['expected_assignment'] = expectedAssignment;
       }
+      final request = utf8.encode('${jsonEncode(input)}\n');
+      if (request.length > 8388608) {
+        throw VpsStartRejected('Start input is too large');
+      }
+      Future<void> beforeDispatch() async {
+        await authorize();
+        dispatching = true;
+      }
+
+      if (ownerPassword != null) {
+        if (ownerPassword.isEmpty ||
+            checkpoint == null ||
+            checkpoint['execution']?['enabled'] != true ||
+            checkpoint['execution']?['scope']?['start_action'] == null ||
+            checkpoint['workspace'] != null ||
+            checkpoint['effects'] != null ||
+            expectedAssignment != null ||
+            credentialBindings == null) {
+          throw VpsStartRejected('Owner replacement requires a fresh Start');
+        }
+        return await _ownerStart(c, ownerPassword, request, beforeDispatch);
+      }
       final result = _json(
         await _exchange(
           c,
           'setup-checked',
-          utf8.encode('${jsonEncode(input)}\n'),
-          authorizeDispatch: () async {
-            await authorize();
-            dispatching = true;
-          },
+          request,
+          authorizeDispatch: beforeDispatch,
         ),
       );
       if (result.length == 1 && result['error'] == 'start_rejected') {
@@ -844,10 +857,63 @@ revoke_workspace_key '$id'
     }
   }
 
-  Future<T> _withClient<T>(
+  static Future<
+    (Uint8List, ({String digest, Map<String, String> files}), List<String>)
+  >
+  _runtimeBundle() async {
+    final archive =
+        (await rootBundle.load(
+          '$_runnerAssets/$_archive',
+        )).buffer.asUint8List();
+    final sums = await rootBundle.loadString('$_runnerAssets/SHA256SUMS.txt');
+    final distribution = verifyDistribution(archive, sums);
+    final assets =
+        (await AssetManifest.loadFromAssetBundle(rootBundle)).listAssets();
+    return (archive, distribution, assets);
+  }
+
+  Future<Map<String, dynamic>> _ownerStart(
     Map<String, dynamic> c,
-    Future<T> Function(SSHClient client) action,
+    String password,
+    List<int> request,
+    Future<void> Function() authorize,
   ) async {
+    validateConnection(c, c['owner'] as String, c['plugin_id'] as String);
+    final (archive, distribution, assets) = await _runtimeBundle();
+    final signer =
+        assets.contains(_runnerSigners)
+            ? (await rootBundle.loadString(_runnerSigners)).trim()
+            : null;
+    final public = (await _controllerIdentity(c)).toPublicKey().encode();
+    final id = c['executor_id'] as String;
+    final script = _installationScript(
+      distribution.digest,
+      distribution.files,
+      'ssh-ed25519 ${base64Encode(public)} hivra-workspace-$id',
+      id,
+      owner: c['owner'] as String,
+      pluginId: c['plugin_id'] as String,
+      payload: archive,
+      reinstall: true,
+      updateSigner: signer,
+      ownerStart: request,
+    );
+    return _withClient(c, (client) async {
+      await authorize();
+      final result = _json(
+        await _execute(
+          client,
+          'sh -s',
+          utf8.encode(script),
+          timeout: const Duration(minutes: 4),
+        ),
+      );
+      if (result['error'] == 'start_rejected') throw VpsStartRejected();
+      return result;
+    }, ownerPassword: password);
+  }
+
+  Future<SSHKeyPair> _controllerIdentity(Map<String, dynamic> c) async {
     final key = await _key(c);
     if (key == null) throw StateError('Unlock the Capsule VPS key');
     final identity = SSHKeyPair.fromPem(key).single;
@@ -855,6 +921,17 @@ revoke_workspace_key '$id'
         c['executor_id']) {
       throw StateError('Saved VPS key does not match the connection');
     }
+    return identity;
+  }
+
+  Future<T> _withClient<T>(
+    Map<String, dynamic> c,
+    Future<T> Function(SSHClient client) action, {
+    String? ownerPassword,
+  }) async {
+    // An administrative Start authenticates without the controller key.
+    final identity =
+        ownerPassword == null ? await _controllerIdentity(c) : null;
     final socket = await SSHSocket.connect(
       c['host'] as String,
       c['port'] as int,
@@ -863,7 +940,8 @@ revoke_workspace_key '$id'
     final client = SSHClient(
       socket,
       username: 'root',
-      identities: [identity],
+      identities: identity == null ? [] : [identity],
+      onPasswordRequest: ownerPassword == null ? null : () => ownerPassword,
       onVerifyHostKey: (_, bytes) => utf8.decode(bytes) == c['fingerprint'],
     );
     try {
@@ -1057,6 +1135,7 @@ revoke_workspace_key '$id'
     required List<int>? payload,
     required bool reinstall,
     required String? updateSigner,
+    List<int>? ownerStart,
   }) {
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(executorId) ||
         !RegExp(
@@ -1075,6 +1154,23 @@ revoke_workspace_key '$id'
           r'^hivra-runtime ssh-ed25519 [A-Za-z0-9+/]{68}$',
         ).hasMatch(updateSigner)) {
       throw StateError('Invalid VPS runtime publisher');
+    }
+    if (ownerStart != null &&
+        (owner == null ||
+            payload == null ||
+            ownerStart.isEmpty ||
+            ownerStart.length > 8388608)) {
+      throw StateError('An owner Start needs a verified runner and assignment');
+    }
+    final start = ownerStart == null ? null : _json(utf8.decode(ownerStart));
+    final handoff = start?['checkpoint']?['execution']?['handoff_id'];
+    if (start != null &&
+        (start['owner'] != owner ||
+            start['plugin_id'] != pluginId ||
+            start['executor_id'] != executorId ||
+            handoff is! String ||
+            !RegExp(r'^[0-9a-f]{64}$').hasMatch(handoff))) {
+      throw StateError('Start must match the selected VPS and plugin');
     }
     final controller =
         owner == null ? executorId : '$executorId $owner $pluginId';
@@ -1127,7 +1223,8 @@ same_distribution() (
 $hashes
 HIVRA_HASHES
 )
-if [ -x "\$base/current/bin/hivra-workspace-runner" ] &&
+if [ "${ownerStart == null ? 1 : 0}" = 1 ] &&
+   [ -x "\$base/current/bin/hivra-workspace-runner" ] &&
    [ -x "\$base/control" ] && [ ! -L "\$base/control" ] &&
    [ -f "\$unit" ] && [ ! -L "\$unit" ] &&
    cmp -s "\$unit" "\$base/current/hivra-workspace-runner.service" &&
@@ -1146,7 +1243,7 @@ elif [ "${reinstall ? 1 : 0}" = 1 ] || [ ! -x "\$base/current/bin/hivra-workspac
     exit 0
   fi
 id hivra-workspace >/dev/null 2>&1 || useradd --system --home-dir "\$data" --shell /usr/sbin/nologin hivra-workspace
-install -d -m 700 -o hivra-workspace -g hivra-workspace "\$data"
+${ownerStart == null ? r'install -d -m 700 -o hivra-workspace -g hivra-workspace "$data"' : ''}
 prepare_runtime
 base64 -d >"\$base/staging/runner.tar.gz" <<'HIVRA_ARCHIVE'
 ${payload == null ? '' : base64Encode(payload)}
@@ -1154,6 +1251,43 @@ HIVRA_ARCHIVE
 printf '%s  %s\\n' '$digest' "\$base/staging/runner.tar.gz" | sha256sum -c - >/dev/null
 extract_runtime
 write_control "\$base/staging/control.next"
+${ownerStart == null ? '' : '''
+# Replaying a confirmed handoff must not stop or start the service again.
+grant_file="\$data/capsules/$owner/plugin_state/$pluginId/workspace-execution.v1.json"
+if [ -f "\$grant_file" ] && grep -Fq '"handoff_id":"$handoff"' "\$grant_file"; then
+  cat "\$data/runner.json"
+  rm -rf "\$base/staging"
+  exit 0
+fi
+# Validate exactly one new owner Start on an empty workspace. The staged
+# runtime has no timers and cannot adopt the old plugin's state or secrets.
+candidate=\$(mktemp -d /var/lib/.hivra-workspace.XXXXXXXX)
+trap 'rm -rf "\$candidate"; rm -f "\$base/start.next"; rollback_runtime' EXIT
+install -d -m 700 -o hivra-workspace -g hivra-workspace "\$candidate"
+if ! runuser -u hivra-workspace -- env HIVRA_WORKSPACE_EXECUTOR_ID="$executorId" \\
+  HIVRA_WORKSPACE_CONTROLLER_OWNER="$owner" HIVRA_WORKSPACE_CONTROLLER_PLUGIN="$pluginId" \\
+  "\$base/staging/bin/hivra-workspace-runner" setup "\$candidate" >"\$base/start.next" <<'HIVRA_START'
+${jsonEncode(start)}
+HIVRA_START
+then
+  printf '%s\\n' '{"error":"start_rejected"}'
+  exit 0
+fi
+[ -s "\$candidate/runner.json" ] && [ -s "\$base/start.next" ]
+rm -f "\$base/start.next"
+[ -d "\$data" ] && [ ! -L "\$data" ]
+[ ! -L /root/.ssh ] && [ ! -L /root/.ssh/authorized_keys ]
+# Drain the managed service before moving its only bootable state. A failed
+# activation may roll back binaries, never the retired execution grant.
+retired=\$(mktemp -d /var/lib/.hivra-retired.XXXXXXXX)
+systemctl disable hivra-workspace-runner.service >/dev/null 2>&1
+systemctl stop hivra-workspace-runner.service
+[ "\$(systemctl show -p ActiveState --value hivra-workspace-runner.service)" = inactive ]
+[ "\$(systemctl show -p MainPID --value hivra-workspace-runner.service)" = 0 ]
+mv -T "\$data" "\$retired/data"
+rm -rf "\$retired"
+rm -f "\$base/uninstall.json" "\$base/uninstall.next"
+'''}
 activate_runtime 1
 fi
 ${updateSigner == null ? '' : '''
@@ -1180,19 +1314,29 @@ fi
 install -d -m 700 /root/.ssh
 [ ! -L /root/.ssh/authorized_keys ]
 [ ! -L /root/.ssh/authorized_keys.hivra.next ]
-if [ ! -f /root/.ssh/authorized_keys ] ||
+if [ "${ownerStart == null ? 0 : 1}" = 1 ] || [ ! -f /root/.ssh/authorized_keys ] ||
    ! awk -v expected='$keyLine' -v marker='hivra-workspace-$executorId' '\$NF == marker { count++; exact = (\$0 == expected) } END { exit !(count == 1 && exact) }' /root/.ssh/authorized_keys; then
   trap 'rm -f /root/.ssh/authorized_keys.hivra.next' EXIT
   trap 'exit 1' HUP INT TERM
   touch /root/.ssh/authorized_keys
-  awk '\$NF != "hivra-workspace-$executorId" { print }' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
+  awk -v retire=${ownerStart == null ? 0 : 1} -v key="hivra-workspace-$executorId" '
+    \$NF == key {next}
+    retire && index(\$0, "restrict,command=\\"/opt/hivra-workspace/control ") == 1 && \$NF ~ /^hivra-workspace-[0-9a-f]+\$/ {next}
+    {print}
+  ' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.hivra.next
   printf '%s\\n' '$keyLine' >> /root/.ssh/authorized_keys.hivra.next
   chmod 600 /root/.ssh/authorized_keys.hivra.next
   mv /root/.ssh/authorized_keys.hivra.next /root/.ssh/authorized_keys
   trap - EXIT HUP INT TERM
 fi
 chmod 600 /root/.ssh/authorized_keys
-printf '%s\\n' '{"connected":true}'
+${ownerStart == null ? r'''printf '%s\n' '{"connected":true}' ''' : r'''
+# Publish only the validated fresh grant. Never re-enable a previous one.
+mv -T "$candidate" "$data"
+systemctl start hivra-workspace-runner.service
+systemctl is-active --quiet hivra-workspace-runner.service
+cat "$data/runner.json"
+'''}
 ''';
   }
 

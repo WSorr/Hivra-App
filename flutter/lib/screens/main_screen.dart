@@ -657,6 +657,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     revoke = false,
                     approvedScope,
                     credentialBindings,
+                    ownerPassword,
                     settings = const {},
                   }) {
                     if (_pluginRuntime.activeCapsuleRootHex() !=
@@ -673,6 +674,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                       revoke: revoke,
                       approvedScope: approvedScope,
                       credentialBindings: credentialBindings,
+                      ownerPassword: ownerPassword,
                       settings: settings,
                     );
                   },

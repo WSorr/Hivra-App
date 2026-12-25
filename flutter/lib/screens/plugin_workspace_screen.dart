@@ -38,6 +38,7 @@ class PluginWorkspaceScreen extends StatefulWidget {
     Map<String, dynamic>? approvedScope,
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic> settings,
+    String? ownerPassword,
   })?
   configureExecution;
   final Future<void> Function({
@@ -351,7 +352,22 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         if (hours.isNotEmpty && duration == null) {
           throw const FormatException(_permissionDurationError);
         }
-        if (!_hasAccess(access)) {
+        final link = _view?['host_connection'];
+        // A new owner Start may retire an installation whose old grant the
+        // selected controller cannot read. Never turn a failed Start into this.
+        final replace =
+            _startsWithDraft(selectedAction) &&
+            _remoteSelected &&
+            link?['saved'] == true &&
+            (link?['package_updated'] == true ||
+                const {
+                  'unavailable',
+                  'replaced',
+                  'setup_unconfirmed',
+                }.contains(link?['health']) ||
+                _view?['current_vps_run']?['state'] == 'unavailable' ||
+                (_edited && _view?['execution']?['running'] == true));
+        if (replace || !_hasAccess(access)) {
           setState(() {
             _choosing = true;
             _busy = false;
@@ -361,6 +377,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             scope: scope,
             settings: settings,
             initialDurationHours: hours,
+            replace: replace,
           );
           if (!mounted || generation != _presentationGeneration) return;
           setState(() {
@@ -1147,6 +1164,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     bool forChoice = false,
     String? publicReadLabel,
     String initialDurationHours = '',
+    bool replace = false,
   }) async {
     final configure = widget.configureExecution;
     if (configure == null) throw StateError('Owner permissions unavailable');
@@ -1238,7 +1256,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           for (final field in entry.value as List) field['id'] as String: '',
         },
     };
+    var ownerPassword = '';
     String? permissionIssue() {
+      if (replace && ownerPassword.trim().isEmpty) {
+        return 'Enter the VPS root password.';
+      }
       for (final entry in declarations.entries) {
         for (final field in entry.value as List) {
           final alias = entry.key as String;
@@ -1286,6 +1308,25 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            if (replace) ...[
+                              const Text(
+                                'Start replaces the runner on this VPS and revokes its previous permissions. You take over existing orders and positions. If the new run fails to start after the old one stops, the old run stays stopped.',
+                              ),
+                              TextField(
+                                key: const ValueKey('vps-start-owner-password'),
+                                obscureText: true,
+                                enableSuggestions: false,
+                                autocorrect: false,
+                                onChanged:
+                                    (value) =>
+                                        update(() => ownerPassword = value),
+                                decoration: const InputDecoration(
+                                  labelText:
+                                      'VPS root password for this Start only',
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                            ],
                             if (startDestination != null) ...[
                               Text(
                                 'Start on $startDestination',
@@ -1450,7 +1491,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               permissionIssue() != null
                                   ? null
                                   : () => Navigator.pop(context, true),
-                          child: const Text('Allow'),
+                          child: Text(replace ? 'Confirm Start' : 'Allow'),
                         ),
                       ],
                     ),
@@ -1530,6 +1571,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       expectedRevision: expectedRevision,
       approvedScope: approvedScope,
       credentialBindings: retainedAccess == null ? selected : null,
+      ownerPassword: replace ? ownerPassword : null,
       settings: retainedAccess == null ? settings : const {},
     );
     if (!mounted || generation != _presentationGeneration) return false;

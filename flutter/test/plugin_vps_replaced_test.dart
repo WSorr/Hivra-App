@@ -113,6 +113,17 @@ Future<void> _chooseSymbol(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _approveOwnerStart(WidgetTester tester) async {
+  final password = find.byKey(const ValueKey('vps-start-owner-password'));
+  final submit = find.byKey(const ValueKey('plugin-confirm-permissions'));
+  expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+  await tester.enterText(password, 'test-owner-only');
+  await tester.pumpAndSettle();
+  await tester.ensureVisible(submit);
+  await tester.tap(submit);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   for (final (device, size) in [
     ('phone', const Size(393, 820)),
@@ -158,11 +169,13 @@ void main() {
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               expectSync(enabled, isTrue);
               expectSync(revoke, isFalse);
               expectSync(approvedScope?['start_action'], 'start');
+              expectSync(ownerPassword, 'test-owner-only');
               starts.add(Map.of(settings));
               return _view(health: 'running', port: port);
             },
@@ -221,13 +234,8 @@ void main() {
 
         await _chooseSymbol(tester);
         await _press(tester, _start);
-        if (!hasAccess) {
-          expect(starts, isEmpty);
-          await tester.tap(
-            find.byKey(const ValueKey('plugin-confirm-permissions')),
-          );
-          await tester.pumpAndSettle();
-        }
+        expect(starts, isEmpty);
+        await _approveOwnerStart(tester);
         expect(starts, [
           {'symbol': 'LINK-USDT', 'period': '5m', 'margin': 1.0},
         ]);
@@ -260,6 +268,7 @@ void main() {
             revoke = false,
             approvedScope,
             credentialBindings,
+            ownerPassword,
             settings = const {},
           }) async {
             expectSync(approvedScope?['start_action'], 'start_saved');
@@ -313,6 +322,7 @@ void main() {
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               expectSync(enabled, isFalse);

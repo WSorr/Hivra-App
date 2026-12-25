@@ -848,6 +848,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
   Future<Map<String, dynamic>> _startWorkspaceOnVps({
     required WasmPluginRecord record,
     required Map<String, dynamic> selected,
+    required String? ownerPassword,
     required int? expiresAtMs,
     required int? expectedRevision,
     required Map<String, dynamic> approvedScope,
@@ -870,6 +871,15 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       );
       if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
       final replacingPackage = _isPreviousPackageAssignment(record, grant);
+      if (ownerPassword != null &&
+          (ownerPassword.isEmpty ||
+              credentialBindings == null ||
+              expectedRevision != grant?['revision'] ||
+              grant?['start_pending'] == true)) {
+        throw StateError(
+          'Review the current VPS assignment before a new owner Start',
+        );
+      }
       if (replacingPackage &&
           (selected['executor_id'] != grant?['executor_id'] ||
               credentialBindings == null ||
@@ -877,12 +887,13 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         throw StateError(_updatedPackageStart);
       }
       Map<String, dynamic>? expectedAssignment;
-      if (grant?['executor'] == 'vps') {
-        if (grant!['executor_id'] != selected['executor_id']) {
-          throw StateError(
-            'Reconnect or stop the assignment on its current VPS',
-          );
-        }
+      final onVps = grant != null && grant['executor'] == 'vps';
+      if (onVps && grant['executor_id'] != selected['executor_id']) {
+        throw StateError(
+          'Reconnect or stop the assignment on its current VPS',
+        );
+      }
+      if (onVps && ownerPassword == null) {
         final status = await _readAssignedStatus(grant, selected);
         final state = status['runner']?['state'];
         if (state == 'running') {
@@ -925,6 +936,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           throw StateError('Open the current VPS run before replacing it');
         }
       }
+
       Future<void> confirmDestination() async {
         if (!mapEquals(
           selected,
@@ -958,6 +970,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           record,
           credentialBindings: credentialBindings,
           checkpoint: request,
+          ownerPassword: ownerPassword,
           expectedAssignment: expectedAssignment,
           authorize: () async {
             await confirmDestination();
@@ -1021,6 +1034,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     Map<String, dynamic>? approvedScope,
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic> settings = const {},
+    String? ownerPassword,
     String? releaseToExecutorId,
     String? expectedHandoffId,
     Future<void> Function()? authorizeRelease,
@@ -1036,6 +1050,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       return _startWorkspaceOnVps(
         record: record,
         selected: c!,
+        ownerPassword: ownerPassword,
         expiresAtMs: expiresAtMs,
         expectedRevision: expectedRevision,
         approvedScope: approvedScope!,
