@@ -155,6 +155,7 @@ class PluginWorkspaceRemoteService {
     required bool Function() stillOwned,
     required Future<void> Function(Future<void> Function() save) saveAuthorized,
     String? assignedExecutorId,
+    String? runningCommit,
     bool reinstall = false,
   }) async {
     final pluginId = record.pluginId!;
@@ -202,6 +203,7 @@ class PluginWorkspaceRemoteService {
       if (previous == null || !stillOwned()) {
         throw StateError('Connect the VPS for this workspace first');
       }
+      if (runningCommit == distribution.commit) return;
       if (!assets.contains(_runnerSignature)) {
         throw StateError('This build has no signed VPS runtime update');
       }
@@ -858,7 +860,11 @@ revoke_workspace_key '$id'
   }
 
   static Future<
-    (Uint8List, ({String digest, Map<String, String> files}), List<String>)
+    (
+      Uint8List,
+      ({String digest, String commit, Map<String, String> files}),
+      List<String>,
+    )
   >
   _runtimeBundle() async {
     final archive =
@@ -1027,10 +1033,8 @@ revoke_workspace_key '$id'
     return Map<String, dynamic>.from(value);
   }
 
-  static ({String digest, Map<String, String> files}) verifyDistribution(
-    List<int> bytes,
-    String sums,
-  ) {
+  static ({String digest, String commit, Map<String, String> files})
+  verifyDistribution(List<int> bytes, String sums) {
     final digest = sha256.convert(bytes).toString();
     if (bytes.isEmpty ||
         bytes.length > 16 * 1024 * 1024 ||
@@ -1093,6 +1097,7 @@ revoke_workspace_key '$id'
     }
     return (
       digest: digest,
+      commit: fields['source_commit']!,
       files: {
         for (final entry in entries.files.where((e) => e.isFile))
           entry.name: sha256.convert(entry.content as List<int>).toString(),

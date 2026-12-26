@@ -277,7 +277,12 @@ void main() {
       final workspace = await open();
       expect(workspace['host_connection']['target'], 'vps');
       expect(workspace['actions'], isEmpty);
-      expect(phone.actions, isEmpty);
+      expect(phone.actions, ['open']);
+      expect(workspace['host_connection']['assignment'], {
+        'handoff_id': before['handoff_id'],
+        'revision': before['revision'],
+        'fingerprint': 'SHA256:${'A' * 43}',
+      });
       expect(
         await controller.readWorkspaceExecution(record, enforceHost: false),
         isNull,

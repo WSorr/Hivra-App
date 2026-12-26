@@ -219,6 +219,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final connection = view?['host_connection'];
     return _selectsVps(view) &&
         (unavailable ||
+            view?['current_vps_run'] != null ||
             connection['target'] != 'vps' ||
             connection['health'] != 'running' ||
             connection['package_updated'] == true) &&
@@ -366,7 +367,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                   'replaced',
                   'setup_unconfirmed',
                 }.contains(link?['health']) ||
-                _view?['current_vps_run']?['state'] == 'unavailable' ||
+                _view?['current_vps_run'] != null ||
                 (_edited && _view?['execution']?['running'] == true));
         if (replacement || !_hasAccess(access)) {
           setState(() {
@@ -2221,7 +2222,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       onPressed: _choosing ? null : _useOnline,
                       child: const Text('Recover local access'),
                     ),
-                  if (currentRun != null && currentRun['state'] == 'running')
+                  if (currentRun != null &&
+                      currentRun['state'] == 'running') ...[
                     panel('Current status', [
                       if (_observationUnavailable)
                         Text(
@@ -2256,7 +2258,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                   : () => _connectVps(restoreAccess: true),
                           child: const Text('Restore VPS access'),
                         ),
-                    ], icon: Icons.monitor_heart_outlined)
+                    ], icon: Icons.monitor_heart_outlined),
+                    if (startInConfiguration != null &&
+                        !_observationUnavailable)
+                      configuration(view!),
+                  ]
                   // Until the pending handoff is observed, a different ID can
                   // still be the old run replying during replacement.
                   else if (view != null &&

@@ -214,6 +214,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     required int port,
     required String password,
     required Future<bool> Function(String) trustPeer,
+    String? runningCommit,
     bool reinstall = false,
   }) async {
     final owner = activeCapsuleRootHex();
@@ -232,6 +233,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       port: port,
       password: password,
       trustPeer: trustPeer,
+      runningCommit: runningCommit,
       reinstall: reinstall,
       assignedExecutorId:
           grant?['executor'] == 'vps' ? grant!['executor_id'] as String : null,
@@ -526,6 +528,53 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     );
     final c = await _remote.connection(owner, record.pluginId!);
     final workspace = (owner, record.pluginId!);
+    Future<Map<String, dynamic>> controllerView(
+      Map<String, dynamic> selected,
+      Map<String, dynamic> run,
+    ) async {
+      final token = run['token'] as Map?;
+      final verified =
+          run['stale'] != true &&
+          token?['owner'] == owner &&
+          token?['plugin_id'] == record.pluginId &&
+          token?['handoff_id'] is String &&
+          token?['revision'] is int;
+      // Only the installed package supplies the form and permission request.
+      // An enrolled controller never imports the other device's grant.
+      final draft =
+          verified
+              ? await super.runWorkspaceAction(
+                record: record,
+                action: 'open',
+                readOnly: true,
+              )
+              : const <String, dynamic>{};
+      return {
+        'title': record.displayName,
+        ...draft,
+        'fields': draft['fields'] ?? const [],
+        'actions': [
+          for (final a in draft['actions'] as List? ?? const [])
+            if (a['host'] == 'workspace.start') a,
+        ],
+        'execution': null,
+        'current_vps_run': run,
+        'host_connection': {
+          'target': 'vps',
+          'host': selected['host'],
+          'port': selected['port'],
+          'saved': true,
+          if (verified)
+            'assignment': {
+              'handoff_id': token!['handoff_id'],
+              'revision': token['revision'],
+              'fingerprint': selected['fingerprint'],
+            },
+          'health': run['stale'] == true ? 'unavailable' : 'running',
+        },
+      };
+    }
+
     if (grant?['executor'] == 'vps') {
       final previousPackage = _isPreviousPackageAssignment(record, grant);
       final opening = action == 'open';
@@ -646,6 +695,15 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         }
         if (previousPackage && unavailable == null) {
           observation = result!['view'] as Map;
+        }
+      }
+      if (opening &&
+          unavailable == 'replaced' &&
+          connection?['selected'] == true &&
+          grant['start_pending'] != true) {
+        final run = await _readSelectedVpsRun(record, owner, connection!);
+        if (run['token']?['owner'] == owner && run['stale'] != true) {
+          return controllerView(connection, run);
         }
       }
       if (activeCapsuleRootHex() != owner ||
@@ -769,20 +827,9 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           record.capabilities.contains('workspace.schedule') &&
           (grant == null || !workspaceExecutionIsActive(grant))) {
         currentRun = await _readSelectedVpsRun(record, owner, c);
-        if (currentRun['state'] == 'running') {
-          return {
-            'title': record.displayName,
-            'fields': const [],
-            'actions': const [],
-            'current_vps_run': currentRun,
-            'host_connection': {
-              'target': 'vps',
-              'host': c['host'],
-              'port': c['port'],
-              'saved': true,
-              'health': currentRun['stale'] == true ? 'unavailable' : 'running',
-            },
-          };
+        if (currentRun['state'] == 'running' ||
+            currentRun['token']?['handoff_id'] is String) {
+          return controllerView(c, currentRun);
         }
       } else {
         _vpsStatusReads.remove(workspace);
@@ -900,10 +947,22 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           observedAssignment['fingerprint'] != selected['fingerprint']) {
         throw StateError('The selected VPS changed. Refresh before Start.');
       }
-      if (ownerPassword == null && !onVps && observedAssignment != null) {
-        throw StateError('Reconnect to the confirmed VPS assignment.');
-      }
-      if (onVps && ownerPassword == null) {
+      // A fresh device approval replaces a verified run using the same
+      // compare-and-set as the initiating device. No remote secrets are reused.
+      if (ownerPassword == null &&
+          observedAssignment != null &&
+          (!onVps || observedAssignment['handoff_id'] != grant['handoff_id'])) {
+        if (credentialBindings == null ||
+            grant?['start_pending'] == true ||
+            observedAssignment['handoff_id'] is! String ||
+            observedAssignment['revision'] is! int) {
+          throw StateError('Refresh and approve the current VPS assignment.');
+        }
+        expectedAssignment = {
+          'handoff_id': observedAssignment['handoff_id'],
+          'revision': observedAssignment['revision'],
+        };
+      } else if (onVps && ownerPassword == null) {
         final status = await _readAssignedStatus(grant, selected);
         final state = status['runner']?['state'];
         if (state == 'running') {
@@ -939,6 +998,19 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
                   observedAssignment['revision'] != execution['revision'])) {
             throw StateError(
               'The VPS assignment changed. Refresh before Start.',
+            );
+          }
+          // Only the assigned key can apply a signed in-place update. The
+          // runner still checks the displayed assignment after the restart.
+          if (status['runner']['source_commit'] case final String commit) {
+            await connectWorkspaceVps(
+              record: record,
+              host: selected['host'] as String,
+              port: selected['port'] as int,
+              password: '',
+              trustPeer: (_) async => false,
+              reinstall: true,
+              runningCommit: commit,
             );
           }
         } else if (state != 'not_started' || observedAssignment != null) {
