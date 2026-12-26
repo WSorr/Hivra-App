@@ -654,9 +654,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     required enabled,
                     required expiresAtMs,
                     expectedRevision,
+                    observedAssignment,
                     revoke = false,
                     approvedScope,
                     credentialBindings,
+                    ownerPassword,
                     settings = const {},
                   }) {
                     if (_pluginRuntime.activeCapsuleRootHex() !=
@@ -670,9 +672,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                       enabled: enabled,
                       expiresAtMs: expiresAtMs,
                       expectedRevision: expectedRevision,
+                      observedAssignment: observedAssignment,
                       revoke: revoke,
                       approvedScope: approvedScope,
                       credentialBindings: credentialBindings,
+                      ownerPassword: ownerPassword,
                       settings: settings,
                     );
                   },

@@ -5,6 +5,7 @@ import '../services/plugin_capability_dispatcher.dart';
 import '../services/plugin_workspace_remote_service.dart'
     show VpsRunOperation, VpsStartUnconfirmed, VpsStartRejected;
 
+import 'package:dartssh2/dartssh2.dart' show SSHAuthFailError;
 import 'package:flutter/material.dart';
 
 typedef PluginWorkspaceAction =
@@ -34,10 +35,12 @@ class PluginWorkspaceScreen extends StatefulWidget {
     required bool enabled,
     required int? expiresAtMs,
     int? expectedRevision,
+    Map<String, dynamic>? observedAssignment,
     bool revoke,
     Map<String, dynamic>? approvedScope,
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic> settings,
+    String? ownerPassword,
   })?
   configureExecution;
   final Future<void> Function({
@@ -217,6 +220,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     final connection = view?['host_connection'];
     return _selectsVps(view) &&
         (unavailable ||
+            view?['current_vps_run'] != null ||
             connection['target'] != 'vps' ||
             connection['health'] != 'running' ||
             connection['package_updated'] == true) &&
@@ -351,7 +355,22 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         if (hours.isNotEmpty && duration == null) {
           throw const FormatException(_permissionDurationError);
         }
-        if (!_hasAccess(access)) {
+        final link = _view?['host_connection'];
+        // A new owner Start may retire an installation whose old grant the
+        // selected controller cannot read. Never turn a failed Start into this.
+        final replacement =
+            _startsWithDraft(selectedAction) &&
+            _remoteSelected &&
+            link?['saved'] == true &&
+            (link?['package_updated'] == true ||
+                const {
+                  'unavailable',
+                  'replaced',
+                  'setup_unconfirmed',
+                }.contains(link?['health']) ||
+                _view?['current_vps_run'] != null ||
+                (_edited && _view?['execution']?['running'] == true));
+        if (replacement || !_hasAccess(access)) {
           setState(() {
             _choosing = true;
             _busy = false;
@@ -361,6 +380,12 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             scope: scope,
             settings: settings,
             initialDurationHours: hours,
+            replace: replacement,
+            canKeepRunner:
+                replacement &&
+                _observedAssignment != null &&
+                link?['health'] == 'running' &&
+                link?['package_updated'] != true,
           );
           if (!mounted || generation != _presentationGeneration) return;
           setState(() {
@@ -378,6 +403,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ? _view!['execution']['expires_at_ms'] as int?
                     : DateTime.now().millisecondsSinceEpoch + duration,
             expectedRevision: _view!['execution']['revision'] as int?,
+            observedAssignment: _observedAssignment,
             approvedScope: scope,
             settings: settings,
           );
@@ -459,6 +485,14 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       } else {
         _startResult = _StartResult.checking;
       }
+    } else if (_startResult == _StartResult.confirmed &&
+        !unavailable &&
+        connection?['assignment'] != null &&
+        ((_observedAssignment != null &&
+                _observedAssignment?['handoff_id'] !=
+                    connection['assignment']['handoff_id']) ||
+            view['execution']?['running'] == false)) {
+      _startResult = null;
     }
     final needsChoices = _needsNewVpsChoices(view, unavailable);
     final neededChoices = _needsVpsChoices;
@@ -571,6 +605,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         stopped = await widget.configureExecution!(
           enabled: false,
           expiresAtMs: null,
+          observedAssignment: _observedAssignment,
           revoke: revoke,
           settings: const {},
         );
@@ -599,6 +634,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   }
 
   String _describeError(Object error) => switch (error) {
+    SSHAuthFailError() =>
+      'VPS access denied. Use Restore VPS access in advanced settings to authorize this device.',
     SocketException() || TimeoutException() =>
       'Connection unavailable. Check your network and server availability, then retry. '
           'An unreachable executor may still be running.',
@@ -1140,6 +1177,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     return milliseconds > 0 ? milliseconds : null;
   }
 
+  Map<String, dynamic>? get _observedAssignment =>
+      _view?['host_connection']?['assignment'] as Map<String, dynamic>?;
+
   Future<bool> _authorize(
     Map<String, dynamic> access, {
     Map<String, dynamic>? scope,
@@ -1147,12 +1187,15 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     bool forChoice = false,
     String? publicReadLabel,
     String initialDurationHours = '',
+    bool replace = false,
+    bool canKeepRunner = false,
   }) async {
     final configure = widget.configureExecution;
     if (configure == null) throw StateError('Owner permissions unavailable');
     final generation = _presentationGeneration;
     final execution = _view?['execution'] as Map?;
     final expectedRevision = execution?['revision'] as int?;
+    final observedAssignment = _observedAssignment;
     final retainedScope =
         publicReadLabel != null &&
                 execution?['active'] == true &&
@@ -1238,7 +1281,12 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           for (final field in entry.value as List) field['id'] as String: '',
         },
     };
+    var reinstall = replace && !canKeepRunner;
+    var ownerPassword = '';
     String? permissionIssue() {
+      if (reinstall && ownerPassword.trim().isEmpty) {
+        return 'Enter the VPS root password.';
+      }
       for (final entry in declarations.entries) {
         for (final field in entry.value as List) {
           final alias = entry.key as String;
@@ -1286,6 +1334,36 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            if (canKeepRunner)
+                              CheckboxListTile(
+                                contentPadding: EdgeInsets.zero,
+                                value: reinstall,
+                                title: const Text('Reinstall the VPS runner'),
+                                onChanged:
+                                    (value) => update(() {
+                                      reinstall = value == true;
+                                      ownerPassword = '';
+                                    }),
+                              ),
+                            if (reinstall) ...[
+                              const Text(
+                                'Start replaces the runner on this VPS and revokes its previous permissions. You take over existing orders and positions. If the new run fails to start after the old one stops, the old run stays stopped.',
+                              ),
+                              TextField(
+                                key: const ValueKey('vps-start-owner-password'),
+                                obscureText: true,
+                                enableSuggestions: false,
+                                autocorrect: false,
+                                onChanged:
+                                    (value) =>
+                                        update(() => ownerPassword = value),
+                                decoration: const InputDecoration(
+                                  labelText:
+                                      'VPS root password for this Start only',
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                            ],
                             if (startDestination != null) ...[
                               Text(
                                 'Start on $startDestination',
@@ -1450,7 +1528,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                               permissionIssue() != null
                                   ? null
                                   : () => Navigator.pop(context, true),
-                          child: const Text('Allow'),
+                          child: Text(replace ? 'Confirm Start' : 'Allow'),
                         ),
                       ],
                     ),
@@ -1528,8 +1606,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
               : DateTime.now().millisecondsSinceEpoch +
                   _permissionDurationMs(hours)!,
       expectedRevision: expectedRevision,
+      observedAssignment: observedAssignment,
       approvedScope: approvedScope,
       credentialBindings: retainedAccess == null ? selected : null,
+      ownerPassword: reinstall ? ownerPassword : null,
       settings: retainedAccess == null ? settings : const {},
     );
     if (!mounted || generation != _presentationGeneration) return false;
@@ -2153,7 +2233,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                       onPressed: _choosing ? null : _useOnline,
                       child: const Text('Recover local access'),
                     ),
-                  if (currentRun != null && currentRun['state'] == 'running')
+                  if (currentRun != null &&
+                      currentRun['state'] == 'running') ...[
                     panel('Current status', [
                       if (_observationUnavailable)
                         Text(
@@ -2188,7 +2269,11 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                                   : () => _connectVps(restoreAccess: true),
                           child: const Text('Restore VPS access'),
                         ),
-                    ], icon: Icons.monitor_heart_outlined)
+                    ], icon: Icons.monitor_heart_outlined),
+                    if (startInConfiguration != null &&
+                        !_observationUnavailable)
+                      configuration(view!),
+                  ]
                   // Until the pending handoff is observed, a different ID can
                   // still be the old run replying during replacement.
                   else if (view != null &&

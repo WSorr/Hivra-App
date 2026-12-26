@@ -36,6 +36,17 @@ import '../bin/plugin_workspace_runner.dart';
 import 'fixtures/plugin_icon_fixture.dart';
 import 'fixtures/plugin_workspace_headless_probe.dart' show legacyVpsCheckpoint;
 
+Future<void> _approveOwnerStart(WidgetTester tester) async {
+  final password = find.byKey(const ValueKey('vps-start-owner-password'));
+  final submit = find.byKey(const ValueKey('plugin-confirm-permissions'));
+  expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+  await tester.enterText(password, 'test-owner-only');
+  await tester.pumpAndSettle();
+  await tester.ensureVisible(submit);
+  await tester.tap(submit);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   test('owner recovery removes only the initiating Hivra SSH key', () async {
     final home = await Directory.systemTemp.createTemp('hivra-revoke-key-');
@@ -266,7 +277,12 @@ void main() {
       final workspace = await open();
       expect(workspace['host_connection']['target'], 'vps');
       expect(workspace['actions'], isEmpty);
-      expect(phone.actions, isEmpty);
+      expect(phone.actions, ['open']);
+      expect(workspace['host_connection']['assignment'], {
+        'handoff_id': before['handoff_id'],
+        'revision': before['revision'],
+        'fingerprint': 'SHA256:${'A' * 43}',
+      });
       expect(
         await controller.readWorkspaceExecution(record, enforceHost: false),
         isNull,
@@ -412,6 +428,12 @@ void main() {
           enforceHost: false,
         );
         final previous = await vps.readWorkspaceExecution(record);
+        // A fresh installation started at one. Capsule history remains intact.
+        await source.changeGrant((g) => g['revision'] = 133);
+        final history = await local.readWorkspaceExecution(
+          record,
+          enforceHost: false,
+        );
         final ports = UnusedWorkspacePorts();
         if (failure == 'unsent') {
           ports.beforeResolve =
@@ -419,6 +441,7 @@ void main() {
         }
         String? sentHandoff;
         late final PluginRuntimeModule module;
+        Map<String, dynamic>? observed;
         Future<Map<String, dynamic>> start() => module.setWorkspaceExecution(
           record: record,
           enabled: true,
@@ -426,7 +449,7 @@ void main() {
               DateTime.now()
                   .add(const Duration(hours: 2))
                   .millisecondsSinceEpoch,
-          expectedRevision: before!['revision'] as int,
+          observedAssignment: observed,
           approvedScope: {...source.schedule, 'start_action': 'prepare'},
         );
         final remote = PluginWorkspaceRemoteService(
@@ -440,6 +463,10 @@ void main() {
               sentHandoff =
                   request['checkpoint']['execution']['handoff_id'] as String;
               expect(sentHandoff, isNot(before!['handoff_id']));
+              expect(request['expected_assignment'], {
+                'handoff_id': previous!['handoff_id'],
+                'revision': previous['revision'],
+              });
               if (failure == 'unacknowledged') {
                 throw StateError('Test acknowledgement lost');
               }
@@ -462,6 +489,25 @@ void main() {
           readActiveCapsuleRootHex: () => source.owner,
           workspaceRemote: remote,
         );
+        final view = await module.runWorkspaceAction(
+          record: record,
+          action: 'open',
+        );
+        observed = view['host_connection']['assignment'];
+        expect(observed?['handoff_id'], previous!['handoff_id']);
+        expect(observed?['revision'], lessThan(history!['revision'] as int));
+        // A second controller reviewed the same revision on another handoff.
+        final confirmed = observed;
+        observed = {...confirmed!, 'handoff_id': 'a' * 64};
+        await expectLater(start(), throwsStateError);
+        expect(sentHandoff, isNull);
+        observed = {
+          ...confirmed,
+          'revision': (confirmed['revision'] as int) + 1,
+        };
+        await expectLater(start(), throwsStateError);
+        expect(sentHandoff, isNull);
+        observed = confirmed;
         await expectLater(start(), switch (failure) {
           'unsent' => throwsA(
             isA<StateError>().having(
@@ -491,7 +537,7 @@ void main() {
         }
         expect(
           await local.readWorkspaceExecution(record, enforceHost: false),
-          before,
+          history,
         );
         final reopened = await module.runWorkspaceAction(
           record: record,
@@ -1521,7 +1567,7 @@ void main() {
           view['execution']['last_result'],
           'Previous assignment finished a cycle',
         );
-        expect(view['execution']['revision'], offline['execution']['revision']);
+        expect(view['host_connection']['assignment'], isNull);
         expect(view['execution']['access'], isNull);
         expect(view['execution']['credentials'], isNull);
         expect(view['actions'], hasLength(1));
@@ -1570,15 +1616,16 @@ void main() {
         expect(calls, isEmpty);
         expect(await snapshot(), before);
         final scope = startScope(view);
-        final revision = view['execution']['revision'] as int;
+        final reviewed =
+            view['host_connection']['assignment'] as Map<String, dynamic>?;
         Future<Map<String, dynamic>> confirmStart({
           bool confirmed = true,
-          int? expectedRevision,
+          Map<String, dynamic>? assignment,
         }) => reopened.setWorkspaceExecution(
           record: updated,
           enabled: true,
           expiresAtMs: null,
-          expectedRevision: expectedRevision ?? revision,
+          observedAssignment: assignment ?? reviewed,
           approvedScope: scope,
           credentialBindings: confirmed ? references(scope) : null,
           settings: newSettings,
@@ -1589,7 +1636,7 @@ void main() {
         );
         await expectLater(confirmStart(confirmed: false), throwsStateError);
         await expectLater(
-          confirmStart(expectedRevision: revision - 1),
+          confirmStart(assignment: {'fingerprint': 'changed'}),
           throwsStateError,
         );
         expect(calls, isEmpty);
@@ -1654,7 +1701,7 @@ void main() {
         calls.clear();
         final second = await confirmStart(
           confirmed: false,
-          expectedRevision: started['execution']['revision'] as int,
+          assignment: started['host_connection']['assignment'],
         );
         expect(second['execution']['running'], isTrue);
         expect(calls.where((operation) => operation != 'status'), [
@@ -1718,9 +1765,11 @@ void main() {
                   required enabled,
                   required expiresAtMs,
                   expectedRevision,
+                  observedAssignment,
                   revoke = false,
                   approvedScope,
                   credentialBindings,
+                  ownerPassword,
                   settings = const {},
                 }) async => fail(
                   'Opening or cancelling the confirmation must not start a runner',
@@ -2386,11 +2435,12 @@ void main() {
     final replacement = {
       ...pending,
       'host_connection': {
-        ...pending['host_connection'] as Map,
+        ...pending['host_connection'] as Map<String, dynamic>,
         'package_updated': false,
+        'assignment': {'handoff_id': 'second', 'revision': 8},
       },
       'execution': {
-        ...pending['execution'] as Map,
+        ...pending['execution'] as Map<String, dynamic>,
         'revision': 8,
         'last_result': 'Second assignment is active',
       },
@@ -2405,15 +2455,25 @@ void main() {
           },
           readWorkspaceStatus: () async {
             polls++;
-            return polls < 3 ? pending : replacement;
+            if (polls < 3) return pending;
+            if (polls < 5) return replacement;
+            return {
+              ...replacement,
+              'host_connection': {
+                ...replacement['host_connection'] as Map<String, dynamic>,
+                'assignment': {'handoff_id': 'third', 'revision': 9},
+              },
+            };
           },
           configureExecution: ({
             required enabled,
             required expiresAtMs,
             expectedRevision,
+            observedAssignment,
             revoke = false,
             approvedScope,
             credentialBindings,
+            ownerPassword,
             settings = const {},
           }) async {
             starts++;
@@ -2421,6 +2481,7 @@ void main() {
             expect(expectedRevision, 7);
             expect(approvedScope?['start_action'], 'start');
             expect(credentialBindings, isEmpty);
+            expect(ownerPassword, 'test-owner-only');
             if (starts == 1) throw VpsStartRejected();
             throw VpsStartUnconfirmed(const SocketException('Lost reply'));
           },
@@ -2455,7 +2516,7 @@ void main() {
     expect(starts, 0);
     await tester.tap(start);
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('plugin-confirm-permissions')));
+    await _approveOwnerStart(tester);
     await tester.pumpAndSettle();
     expect(starts, 1);
     expect(find.text('Start rejected'), findsOneWidget);
@@ -2473,7 +2534,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(start);
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('plugin-confirm-permissions')));
+    await _approveOwnerStart(tester);
     await tester.pumpAndSettle();
     expect(find.text('Start not yet confirmed'), findsOneWidget);
     for (final expected in [2, 3]) {
@@ -2482,8 +2543,15 @@ void main() {
       expect(polls, expected);
       expect(starts, 2);
     }
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(polls, 4);
     expect(find.text('Start confirmed by VPS'), findsOneWidget);
     expect(find.text('Second assignment is active'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(find.text('Start confirmed by VPS'), findsNothing);
+    expect(starts, 2);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -2521,9 +2589,11 @@ void main() {
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               expect(enabled, isFalse);
@@ -2609,9 +2679,11 @@ void main() {
             required enabled,
             required expiresAtMs,
             expectedRevision,
+            observedAssignment,
             revoke = false,
             approvedScope,
             credentialBindings,
+            ownerPassword,
             settings = const {},
           }) async {
             expect(enabled, isFalse);
@@ -2678,9 +2750,11 @@ void main() {
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               expect(enabled, isFalse);
@@ -4976,8 +5050,13 @@ esac
                 };
               },
               listSecrets:
-                  () async =>
-                      throw StateError('Matching access must be reused'),
+                  () async => [
+                    {
+                      'id': 'saved-reference',
+                      'secret_name': 'default:token',
+                      'label': 'Connection token',
+                    },
+                  ],
               connectVps:
                   ({
                     required host,
@@ -4990,28 +5069,38 @@ esac
                 required enabled,
                 required expiresAtMs,
                 expectedRevision,
+                observedAssignment,
                 revoke = false,
                 approvedScope,
                 credentialBindings,
+                ownerPassword,
                 settings = const {},
               }) async {
                 expect(enabled, isTrue);
                 expect(invalidDuration, isFalse);
                 expect(
                   expiresAtMs,
-                  newDuration
-                      ? inInclusiveRange(
-                        submittedAt +
-                            const Duration(minutes: 90).inMilliseconds,
-                        DateTime.now()
-                            .add(const Duration(minutes: 90))
-                            .millisecondsSinceEpoch,
-                      )
-                      : deadline,
+                  inInclusiveRange(
+                    submittedAt +
+                        (newDuration
+                                ? const Duration(minutes: 90)
+                                : const Duration(hours: 24))
+                            .inMilliseconds,
+                    DateTime.now()
+                        .add(
+                          newDuration
+                              ? const Duration(minutes: 90)
+                              : const Duration(hours: 24),
+                        )
+                        .millisecondsSinceEpoch,
+                  ),
                 );
                 expect(expectedRevision, 1);
                 expect(approvedScope?['start_action'], 'begin_owner_workflow');
-                expect(credentialBindings, isNull);
+                expect(ownerPassword, 'test-owner-only');
+                expect(credentialBindings, {
+                  'default': {'token': 'saved-reference'},
+                });
                 configuration.add(Map<String, dynamic>.from(settings));
                 started = true;
                 return view();
@@ -5115,6 +5204,7 @@ esac
           await tester.pumpWidget(const SizedBox());
           return;
         }
+        await _approveOwnerStart(tester);
         expect(configuration, [
           {'selection': 'new-choice', 'period': '1m'},
         ]);
@@ -5361,9 +5451,11 @@ esac
                     required enabled,
                     required expiresAtMs,
                     expectedRevision,
+                    observedAssignment,
                     revoke = false,
                     approvedScope,
                     credentialBindings,
+                    ownerPassword,
                     settings = const {},
                   }) async => fail('Cancel must not grant or start execution'),
             ),
@@ -5477,9 +5569,11 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               expect(enabled, isTrue);
@@ -7212,9 +7306,11 @@ esac
             required enabled,
             required expiresAtMs,
             expectedRevision,
+            observedAssignment,
             revoke = false,
             approvedScope,
             credentialBindings,
+            ownerPassword,
             settings = const {},
           }) async {
             granted = credentialBindings;
@@ -7382,9 +7478,11 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               grants++;
@@ -7479,9 +7577,11 @@ esac
                 required enabled,
                 required expiresAtMs,
                 expectedRevision,
+                observedAssignment,
                 revoke = false,
                 approvedScope,
                 credentialBindings,
+                ownerPassword,
                 settings = const {},
               }) async {
                 grants++;
@@ -7627,9 +7727,11 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               grants++;
@@ -7774,9 +7876,11 @@ esac
                 required enabled,
                 required expiresAtMs,
                 expectedRevision,
+                observedAssignment,
                 revoke = false,
                 approvedScope,
                 credentialBindings,
+                ownerPassword,
                 settings = const {},
               }) async {
                 grants++;
@@ -7900,9 +8004,11 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
+              ownerPassword,
               settings = const {},
             }) async {
               grants++;
