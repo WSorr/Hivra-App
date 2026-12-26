@@ -5,6 +5,7 @@ import '../services/plugin_capability_dispatcher.dart';
 import '../services/plugin_workspace_remote_service.dart'
     show VpsRunOperation, VpsStartUnconfirmed, VpsStartRejected;
 
+import 'package:dartssh2/dartssh2.dart' show SSHAuthFailError;
 import 'package:flutter/material.dart';
 
 typedef PluginWorkspaceAction =
@@ -484,6 +485,14 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
       } else {
         _startResult = _StartResult.checking;
       }
+    } else if (_startResult == _StartResult.confirmed &&
+        !unavailable &&
+        connection?['assignment'] != null &&
+        ((_observedAssignment != null &&
+                _observedAssignment?['handoff_id'] !=
+                    connection['assignment']['handoff_id']) ||
+            view['execution']?['running'] == false)) {
+      _startResult = null;
     }
     final needsChoices = _needsNewVpsChoices(view, unavailable);
     final neededChoices = _needsVpsChoices;
@@ -625,6 +634,8 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
   }
 
   String _describeError(Object error) => switch (error) {
+    SSHAuthFailError() =>
+      'VPS access denied. Use Restore VPS access in advanced settings to authorize this device.',
     SocketException() || TimeoutException() =>
       'Connection unavailable. Check your network and server availability, then retry. '
           'An unreachable executor may still be running.',

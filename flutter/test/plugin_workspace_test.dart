@@ -2435,11 +2435,12 @@ void main() {
     final replacement = {
       ...pending,
       'host_connection': {
-        ...pending['host_connection'] as Map,
+        ...pending['host_connection'] as Map<String, dynamic>,
         'package_updated': false,
+        'assignment': {'handoff_id': 'second', 'revision': 8},
       },
       'execution': {
-        ...pending['execution'] as Map,
+        ...pending['execution'] as Map<String, dynamic>,
         'revision': 8,
         'last_result': 'Second assignment is active',
       },
@@ -2454,7 +2455,15 @@ void main() {
           },
           readWorkspaceStatus: () async {
             polls++;
-            return polls < 3 ? pending : replacement;
+            if (polls < 3) return pending;
+            if (polls < 5) return replacement;
+            return {
+              ...replacement,
+              'host_connection': {
+                ...replacement['host_connection'] as Map<String, dynamic>,
+                'assignment': {'handoff_id': 'third', 'revision': 9},
+              },
+            };
           },
           configureExecution: ({
             required enabled,
@@ -2534,8 +2543,15 @@ void main() {
       expect(polls, expected);
       expect(starts, 2);
     }
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(polls, 4);
     expect(find.text('Start confirmed by VPS'), findsOneWidget);
     expect(find.text('Second assignment is active'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(find.text('Start confirmed by VPS'), findsNothing);
+    expect(starts, 2);
     await tester.pumpWidget(const SizedBox());
   });
 
