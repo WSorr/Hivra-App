@@ -34,6 +34,7 @@ class PluginWorkspaceScreen extends StatefulWidget {
     required bool enabled,
     required int? expiresAtMs,
     int? expectedRevision,
+    Map<String, dynamic>? observedAssignment,
     bool revoke,
     Map<String, dynamic>? approvedScope,
     Map<String, Map<String, String>>? credentialBindings,
@@ -355,7 +356,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         final link = _view?['host_connection'];
         // A new owner Start may retire an installation whose old grant the
         // selected controller cannot read. Never turn a failed Start into this.
-        final replace =
+        final replacement =
             _startsWithDraft(selectedAction) &&
             _remoteSelected &&
             link?['saved'] == true &&
@@ -367,7 +368,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                 }.contains(link?['health']) ||
                 _view?['current_vps_run']?['state'] == 'unavailable' ||
                 (_edited && _view?['execution']?['running'] == true));
-        if (replace || !_hasAccess(access)) {
+        if (replacement || !_hasAccess(access)) {
           setState(() {
             _choosing = true;
             _busy = false;
@@ -377,7 +378,12 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
             scope: scope,
             settings: settings,
             initialDurationHours: hours,
-            replace: replace,
+            replace: replacement,
+            canKeepRunner:
+                replacement &&
+                _observedAssignment != null &&
+                link?['health'] == 'running' &&
+                link?['package_updated'] != true,
           );
           if (!mounted || generation != _presentationGeneration) return;
           setState(() {
@@ -395,6 +401,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                     ? _view!['execution']['expires_at_ms'] as int?
                     : DateTime.now().millisecondsSinceEpoch + duration,
             expectedRevision: _view!['execution']['revision'] as int?,
+            observedAssignment: _observedAssignment,
             approvedScope: scope,
             settings: settings,
           );
@@ -588,6 +595,7 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
         stopped = await widget.configureExecution!(
           enabled: false,
           expiresAtMs: null,
+          observedAssignment: _observedAssignment,
           revoke: revoke,
           settings: const {},
         );
@@ -1157,6 +1165,9 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     return milliseconds > 0 ? milliseconds : null;
   }
 
+  Map<String, dynamic>? get _observedAssignment =>
+      _view?['host_connection']?['assignment'] as Map<String, dynamic>?;
+
   Future<bool> _authorize(
     Map<String, dynamic> access, {
     Map<String, dynamic>? scope,
@@ -1165,12 +1176,14 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
     String? publicReadLabel,
     String initialDurationHours = '',
     bool replace = false,
+    bool canKeepRunner = false,
   }) async {
     final configure = widget.configureExecution;
     if (configure == null) throw StateError('Owner permissions unavailable');
     final generation = _presentationGeneration;
     final execution = _view?['execution'] as Map?;
     final expectedRevision = execution?['revision'] as int?;
+    final observedAssignment = _observedAssignment;
     final retainedScope =
         publicReadLabel != null &&
                 execution?['active'] == true &&
@@ -1256,9 +1269,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
           for (final field in entry.value as List) field['id'] as String: '',
         },
     };
+    var reinstall = replace && !canKeepRunner;
     var ownerPassword = '';
     String? permissionIssue() {
-      if (replace && ownerPassword.trim().isEmpty) {
+      if (reinstall && ownerPassword.trim().isEmpty) {
         return 'Enter the VPS root password.';
       }
       for (final entry in declarations.entries) {
@@ -1308,7 +1322,18 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            if (replace) ...[
+                            if (canKeepRunner)
+                              CheckboxListTile(
+                                contentPadding: EdgeInsets.zero,
+                                value: reinstall,
+                                title: const Text('Reinstall the VPS runner'),
+                                onChanged:
+                                    (value) => update(() {
+                                      reinstall = value == true;
+                                      ownerPassword = '';
+                                    }),
+                              ),
+                            if (reinstall) ...[
                               const Text(
                                 'Start replaces the runner on this VPS and revokes its previous permissions. You take over existing orders and positions. If the new run fails to start after the old one stops, the old run stays stopped.',
                               ),
@@ -1569,9 +1594,10 @@ class _PluginWorkspaceScreenState extends State<PluginWorkspaceScreen>
               : DateTime.now().millisecondsSinceEpoch +
                   _permissionDurationMs(hours)!,
       expectedRevision: expectedRevision,
+      observedAssignment: observedAssignment,
       approvedScope: approvedScope,
       credentialBindings: retainedAccess == null ? selected : null,
-      ownerPassword: replace ? ownerPassword : null,
+      ownerPassword: reinstall ? ownerPassword : null,
       settings: retainedAccess == null ? settings : const {},
     );
     if (!mounted || generation != _presentationGeneration) return false;

@@ -682,6 +682,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       final remoteView = result?['view'];
       final remoteExecution =
           remoteView is Map ? remoteView['execution'] : null;
+      final assigned = result?['execution'];
       final revocationUnconfirmed =
           grant['revoked'] == true &&
           unavailable != 'replaced' &&
@@ -728,11 +729,21 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
                 'last_error',
               ])
                 key: execution[key],
-            'revision': grant['revision'],
           },
         },
         'host_connection': {
           'target': 'vps',
+          // The Capsule guards its saved permission. Only the verified runner
+          // supplies the handoff and revision for commands on this assignment.
+          if (unavailable == null &&
+              assigned is Map &&
+              assigned['handoff_id'] is String &&
+              assigned['revision'] is int)
+            'assignment': {
+              'handoff_id': assigned['handoff_id'],
+              'revision': assigned['revision'],
+              'fingerprint': connection?['fingerprint'],
+            },
           'host': connection?['host'],
           'port': connection?['port'],
           'saved': connection != null,
@@ -850,7 +861,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     required Map<String, dynamic> selected,
     required String? ownerPassword,
     required int? expiresAtMs,
-    required int? expectedRevision,
+    required Map<String, dynamic>? observedAssignment,
     required Map<String, dynamic> approvedScope,
     required Map<String, Map<String, String>>? credentialBindings,
     required Map<String, dynamic> settings,
@@ -872,26 +883,25 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       if (activeCapsuleRootHex() != owner) throw StateError('Capsule changed');
       final replacingPackage = _isPreviousPackageAssignment(record, grant);
       if (ownerPassword != null &&
-          (ownerPassword.isEmpty ||
-              credentialBindings == null ||
-              expectedRevision != grant?['revision'] ||
-              grant?['start_pending'] == true)) {
-        throw StateError(
-          'Review the current VPS assignment before a new owner Start',
-        );
+          (ownerPassword.isEmpty || credentialBindings == null)) {
+        throw StateError('Confirm the runner replacement with owner access.');
       }
       if (replacingPackage &&
           (selected['executor_id'] != grant?['executor_id'] ||
-              credentialBindings == null ||
-              expectedRevision != grant?['revision'])) {
+              credentialBindings == null)) {
         throw StateError(_updatedPackageStart);
       }
       Map<String, dynamic>? expectedAssignment;
       final onVps = grant != null && grant['executor'] == 'vps';
       if (onVps && grant['executor_id'] != selected['executor_id']) {
-        throw StateError(
-          'Reconnect or stop the assignment on its current VPS',
-        );
+        throw StateError('Reconnect or stop the assignment on its current VPS');
+      }
+      if (observedAssignment != null &&
+          observedAssignment['fingerprint'] != selected['fingerprint']) {
+        throw StateError('The selected VPS changed. Refresh before Start.');
+      }
+      if (ownerPassword == null && !onVps && observedAssignment != null) {
+        throw StateError('Reconnect to the confirmed VPS assignment.');
       }
       if (onVps && ownerPassword == null) {
         final status = await _readAssignedStatus(grant, selected);
@@ -920,19 +930,18 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
             );
             return await runWorkspaceAction(record: record, action: 'open');
           }
-          if (credentialBindings == null &&
-              expectedRevision != null &&
-              expectedRevision != execution['revision'] &&
-              !_isPreviousPackageAssignment(record, grant)) {
-            throw StateError(
-              'The VPS permission changed. Refresh before Start.',
-            );
-          }
           expectedAssignment = {
             'handoff_id': execution['handoff_id'],
             'revision': execution['revision'],
           };
-        } else if (state != 'not_started') {
+          if (observedAssignment != null &&
+              (observedAssignment['handoff_id'] != execution['handoff_id'] ||
+                  observedAssignment['revision'] != execution['revision'])) {
+            throw StateError(
+              'The VPS assignment changed. Refresh before Start.',
+            );
+          }
+        } else if (state != 'not_started' || observedAssignment != null) {
           throw StateError('Open the current VPS run before replacing it');
         }
       }
@@ -960,6 +969,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
             ),
         settings: settings,
         releaseToExecutorId: selected['executor_id'] as String,
+        expectedHandoffId: grant?['handoff_id'] as String?,
         authorizeRelease: confirmDestination,
       );
       final candidate = Map<String, dynamic>.from(request['execution'] as Map);
@@ -1035,6 +1045,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
     Map<String, Map<String, String>>? credentialBindings,
     Map<String, dynamic> settings = const {},
     String? ownerPassword,
+    Map<String, dynamic>? observedAssignment,
     String? releaseToExecutorId,
     String? expectedHandoffId,
     Future<void> Function()? authorizeRelease,
@@ -1052,7 +1063,7 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
         selected: c!,
         ownerPassword: ownerPassword,
         expiresAtMs: expiresAtMs,
-        expectedRevision: expectedRevision,
+        observedAssignment: observedAssignment,
         approvedScope: approvedScope!,
         credentialBindings: credentialBindings,
         settings: settings,
@@ -1069,6 +1080,13 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
       throw StateError(_updatedPackageStart);
     }
     if (grant?['executor'] == 'vps') {
+      if (observedAssignment != null &&
+          (observedAssignment['handoff_id'] != grant?['handoff_id'] ||
+              observedAssignment['fingerprint'] != c?['fingerprint'])) {
+        throw StateError(
+          'The VPS assignment changed. Refresh before continuing.',
+        );
+      }
       if (credentialBindings != null) {
         throw StateError(
           'Start a new assignment to use different connections on the VPS, or return execution to this Capsule first',
@@ -1126,7 +1144,8 @@ class PluginRuntimeModule extends PluginWorkspaceRuntime {
           'scope': approvedScope,
           if (enabled || revoke) ...{
             'expires_at_ms': expiresAtMs,
-            'expected_revision': expectedRevision,
+            'expected_revision':
+                observedAssignment?['revision'] ?? expectedRevision,
             'revoke': revoke,
           },
           if (scopedHandoff != null) 'handoff_id': scopedHandoff,

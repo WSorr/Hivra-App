@@ -423,6 +423,12 @@ void main() {
           enforceHost: false,
         );
         final previous = await vps.readWorkspaceExecution(record);
+        // A fresh installation started at one. Capsule history remains intact.
+        await source.changeGrant((g) => g['revision'] = 133);
+        final history = await local.readWorkspaceExecution(
+          record,
+          enforceHost: false,
+        );
         final ports = UnusedWorkspacePorts();
         if (failure == 'unsent') {
           ports.beforeResolve =
@@ -430,6 +436,7 @@ void main() {
         }
         String? sentHandoff;
         late final PluginRuntimeModule module;
+        Map<String, dynamic>? observed;
         Future<Map<String, dynamic>> start() => module.setWorkspaceExecution(
           record: record,
           enabled: true,
@@ -437,7 +444,7 @@ void main() {
               DateTime.now()
                   .add(const Duration(hours: 2))
                   .millisecondsSinceEpoch,
-          expectedRevision: before!['revision'] as int,
+          observedAssignment: observed,
           approvedScope: {...source.schedule, 'start_action': 'prepare'},
         );
         final remote = PluginWorkspaceRemoteService(
@@ -451,6 +458,10 @@ void main() {
               sentHandoff =
                   request['checkpoint']['execution']['handoff_id'] as String;
               expect(sentHandoff, isNot(before!['handoff_id']));
+              expect(request['expected_assignment'], {
+                'handoff_id': previous!['handoff_id'],
+                'revision': previous['revision'],
+              });
               if (failure == 'unacknowledged') {
                 throw StateError('Test acknowledgement lost');
               }
@@ -473,6 +484,25 @@ void main() {
           readActiveCapsuleRootHex: () => source.owner,
           workspaceRemote: remote,
         );
+        final view = await module.runWorkspaceAction(
+          record: record,
+          action: 'open',
+        );
+        observed = view['host_connection']['assignment'];
+        expect(observed?['handoff_id'], previous!['handoff_id']);
+        expect(observed?['revision'], lessThan(history!['revision'] as int));
+        // A second controller reviewed the same revision on another handoff.
+        final confirmed = observed;
+        observed = {...confirmed!, 'handoff_id': 'a' * 64};
+        await expectLater(start(), throwsStateError);
+        expect(sentHandoff, isNull);
+        observed = {
+          ...confirmed,
+          'revision': (confirmed['revision'] as int) + 1,
+        };
+        await expectLater(start(), throwsStateError);
+        expect(sentHandoff, isNull);
+        observed = confirmed;
         await expectLater(start(), switch (failure) {
           'unsent' => throwsA(
             isA<StateError>().having(
@@ -502,7 +532,7 @@ void main() {
         }
         expect(
           await local.readWorkspaceExecution(record, enforceHost: false),
-          before,
+          history,
         );
         final reopened = await module.runWorkspaceAction(
           record: record,
@@ -1532,7 +1562,7 @@ void main() {
           view['execution']['last_result'],
           'Previous assignment finished a cycle',
         );
-        expect(view['execution']['revision'], offline['execution']['revision']);
+        expect(view['host_connection']['assignment'], isNull);
         expect(view['execution']['access'], isNull);
         expect(view['execution']['credentials'], isNull);
         expect(view['actions'], hasLength(1));
@@ -1581,15 +1611,16 @@ void main() {
         expect(calls, isEmpty);
         expect(await snapshot(), before);
         final scope = startScope(view);
-        final revision = view['execution']['revision'] as int;
+        final reviewed =
+            view['host_connection']['assignment'] as Map<String, dynamic>?;
         Future<Map<String, dynamic>> confirmStart({
           bool confirmed = true,
-          int? expectedRevision,
+          Map<String, dynamic>? assignment,
         }) => reopened.setWorkspaceExecution(
           record: updated,
           enabled: true,
           expiresAtMs: null,
-          expectedRevision: expectedRevision ?? revision,
+          observedAssignment: assignment ?? reviewed,
           approvedScope: scope,
           credentialBindings: confirmed ? references(scope) : null,
           settings: newSettings,
@@ -1600,7 +1631,7 @@ void main() {
         );
         await expectLater(confirmStart(confirmed: false), throwsStateError);
         await expectLater(
-          confirmStart(expectedRevision: revision - 1),
+          confirmStart(assignment: {'fingerprint': 'changed'}),
           throwsStateError,
         );
         expect(calls, isEmpty);
@@ -1665,7 +1696,7 @@ void main() {
         calls.clear();
         final second = await confirmStart(
           confirmed: false,
-          expectedRevision: started['execution']['revision'] as int,
+          assignment: started['host_connection']['assignment'],
         );
         expect(second['execution']['running'], isTrue);
         expect(calls.where((operation) => operation != 'status'), [
@@ -1729,6 +1760,7 @@ void main() {
                   required enabled,
                   required expiresAtMs,
                   expectedRevision,
+                  observedAssignment,
                   revoke = false,
                   approvedScope,
                   credentialBindings,
@@ -2423,6 +2455,7 @@ void main() {
             required enabled,
             required expiresAtMs,
             expectedRevision,
+            observedAssignment,
             revoke = false,
             approvedScope,
             credentialBindings,
@@ -2535,6 +2568,7 @@ void main() {
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
@@ -2624,6 +2658,7 @@ void main() {
             required enabled,
             required expiresAtMs,
             expectedRevision,
+            observedAssignment,
             revoke = false,
             approvedScope,
             credentialBindings,
@@ -2694,6 +2729,7 @@ void main() {
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
@@ -5012,6 +5048,7 @@ esac
                 required enabled,
                 required expiresAtMs,
                 expectedRevision,
+                observedAssignment,
                 revoke = false,
                 approvedScope,
                 credentialBindings,
@@ -5393,6 +5430,7 @@ esac
                     required enabled,
                     required expiresAtMs,
                     expectedRevision,
+                    observedAssignment,
                     revoke = false,
                     approvedScope,
                     credentialBindings,
@@ -5510,6 +5548,7 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
@@ -7246,6 +7285,7 @@ esac
             required enabled,
             required expiresAtMs,
             expectedRevision,
+            observedAssignment,
             revoke = false,
             approvedScope,
             credentialBindings,
@@ -7417,6 +7457,7 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
@@ -7515,6 +7556,7 @@ esac
                 required enabled,
                 required expiresAtMs,
                 expectedRevision,
+                observedAssignment,
                 revoke = false,
                 approvedScope,
                 credentialBindings,
@@ -7664,6 +7706,7 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
@@ -7812,6 +7855,7 @@ esac
                 required enabled,
                 required expiresAtMs,
                 expectedRevision,
+                observedAssignment,
                 revoke = false,
                 approvedScope,
                 credentialBindings,
@@ -7939,6 +7983,7 @@ esac
               required enabled,
               required expiresAtMs,
               expectedRevision,
+              observedAssignment,
               revoke = false,
               approvedScope,
               credentialBindings,
